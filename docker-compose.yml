@@ -1,55 +1,54 @@
 services:
-   subgen:
-      container_name: subgen
-      tty: true
-      # Pick the tag for your hardware: latest (or cuda) for NVIDIA, vulkan for Intel/AMD GPUs, cpu for no GPU.
-      image: mccloud/subgen:latest
-      environment:
-         - "WHISPER_MODEL=large-v3-turbo-q5_0"
-         - "PROCADDEDMEDIA=True"
-         - "PROCMEDIAONPLAY=False"
-         - "NAMESUBLANG=aa"
-         - "SKIPIFINTERNALSUBLANG=eng"
-         - "PLEXTOKEN=plextoken"
-         - "PLEXSERVER=http://plexserver:32400"
-         - "JELLYFINTOKEN=token here"
-         - "JELLYFINSERVER=http://jellyfin:8096"
-         - "WEBHOOKPORT=9000"
-         # Each concurrent job loads its own copy of the model (about 1 GB for large-v3-turbo-q5_0).
-         - "CONCURRENT_TRANSCRIPTIONS=2"
-         - "DEBUG=True"
-         - "USE_PATH_MAPPING=False"
-         - "PATH_MAPPING_FROM=/tv"
-         - "PATH_MAPPING_TO=/Volumes/TV"
-         - "CLEAR_VRAM_ON_COMPLETE=True"
-         - "MODEL_PATH=/subgen/models"
-         - "UPDATE=False"
-         - "APPEND=False"
-         - "USE_MODEL_PROMPT=False"
-         - "CUSTOM_MODEL_PROMPT="
-         - "LRC_FOR_AUDIO_FILES=True"
-      volumes:
-         - "${TV}:/tv"
-         - "${MOVIES}:/movies"
-         - "${APPDATA}/subgen/models:/subgen/models"
-      ports:
+  subgen:
+    container_name: subgen
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: registry.home.arpa:5000/ngallodev/subgen:local
+    gpus: all
+    tty: true
+    restart: unless-stopped
+    environment:
+      DEBUG: "True"
+      LRC_FOR_AUDIO_FILES: "True"
+      WHISPER_MODEL: large-v3
+      COMPUTE_TYPE: "float16"
+      WHISPER_THREADS: "4"
+      CLEAR_VRAM_ON_COMPLETE: "True"
+      APPEND: "False"
+      CUSTOM_REGROUP: cm_sl=84_sl=42++++++1
+      CUSTOM_MODEL_PROMPT: ""
+      SUBGEN_KWARGS: >-
+        {'temperature': 0.0, 'no_speech_threshold': 0.95, 'log_prob_threshold': -2.0, 'compression_ratio_threshold': 3.5, 'initial_prompt': 'Transcribe all audible human vocalizations, including speech, choking, sucking, sighs, groans, and nonverbal utterances'}
+      WORD_LEVEL_HIGHLIGHT: "True"
+      CONCURRENT_TRANSCRIPTIONS: "1"
+      TRANSCRIBE_OR_TRANSLATE: transcribe
+      USE_PATH_MAPPING: "False"
+      PROCMEDIAONPLAY: "False"
+      MODEL_PATH: /subgen/models
+      TRANSCRIBE_FOLDERS: /movies
+      PROCADDEDMEDIA: "True"
+      TRANSCRIBE_DEVICE: cuda
+      SKIPIFINTERNALSUBLANG: eng
+      UPDATE: "False"
+      USE_MODEL_PROMPT: "False"
+      MONITOR: "True"
+      NAMESUBLANG: aa
+      STARTUP_SCAN_DB_PATH: "/subgen/state/subgen_scan.db"
+      STARTUP_SCAN_BENCHMARK_LOGGING: "True"
+      STARTUP_SCAN_BENCHMARK_LOG_PATH: "/subgen/state/startup_scan_benchmarks.jsonl"
+      XDG_CACHE_HOME: /cache
+      HF_HOME: /cache/huggingface
+      MPLCONFIGDIR: /cache/matplotlib
+      PYTHONUNBUFFERED: "1"
+    volumes:
+        - subgen_network_drive:/movies:rw
+        - ./models:/subgen/models:rw
+        - "${APPDATA:-./.appdata}/subgen/state:/subgen/state"
+    ports:
          - "9000:9000"
-      # # ⚠️ NVIDIA GPU (image mccloud/subgen:latest or :cuda) ⚠️
-      # # uncomment the following lines to pass the NVIDIA GPU to the container
-      # deploy:
-      #    resources:
-      #       reservations:
-      #          devices:
-      #             - driver: nvidia
-      #               count: 1
-      #               capabilities:
-      #                  - gpu
-      #
-      #
-      # # ⚠️ Intel or AMD GPU, including integrated graphics (image mccloud/subgen:vulkan) ⚠️
-      # # uncomment the following lines to pass the GPU to the container
-      # devices:
-      #    - /dev/dri
-      # group_add:
-      #    - video
-      #    - render
+
+volumes:
+  subgen_network_drive:
+    external: true
+    name: subgen_network_drive
