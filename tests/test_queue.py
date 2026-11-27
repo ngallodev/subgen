@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import pytest
 
+# conftest.py has already patched sys.modules; safe to import subgen now
 import subgen
 from subgen import DeduplicatedQueue
 from subgen_startup_scan.dependencies import StartupScanDependencies
@@ -95,6 +96,16 @@ class TestPut:
         q.task_done()
         q.mark_done(successor)
         q.join()
+
+    def test_force_does_not_duplicate_queued_or_processing_work(self, q):
+        task = _task("/a/b.mkv")
+        assert q.put(task) is True
+        assert q.put_with_result(task, force=True)["status"] == "already_active"
+        active = q.get()
+        assert q.put_with_result(task, force=True)["status"] == "busy"
+        q.task_done()
+        q.mark_done(active)
+        assert q.put_with_result(task, force=True)["status"] == "queued"
 
 class TestPriority:
     def test_detect_language_before_transcribe(self, q):
@@ -247,3 +258,35 @@ def test_cached_queue_rejects_unvalidated_retryable_row():
 
     assert queue_cached_job(deps, "/media/movie.mkv", {"decision": "retryable_error", "audio_tracks_json": "[]"}) is False
     assert queued == []
+
+
+class TestForceQueueing:
+    def test_force_enqueue_bypasses_skip_logic(self, monkeypatch):
+        video = r"C:\media\movie.mkv"
+        monkeypatch.setattr(subgen, "has_audio", lambda path: True)
+        monkeypatch.setattr(subgen, "choose_transcribe_language", lambda *args, **kwargs: subgen.LanguageCode.ENGLISH)
+        monkeypatch.setattr(subgen, "should_whisper_detect_audio_language", False)
+
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError("describe_skip_reason should not run during force enqueue")
+
+        monkeypatch.setattr(subgen, "describe_skip_reason", fail_if_called)
+        put_calls = []
+
+        def fake_put_with_result(item, block=True, timeout=None, force=False):
+            put_calls.append(force)
+            return {"queued": True, "status": "queued", "job_id": "test-job"}
+
+        monkeypatch.setattr(subgen.task_queue, "put_with_result", fake_put_with_result)
+        result = subgen.enqueue_media_job(
+            video,
+            "transcribe",
+            force=True,
+            audio_tracks=[{"language": subgen.LanguageCode.ENGLISH, "default": True}],
+        )
+        assert result["status"] == "queued"
+        assert put_calls == [True]
+
+    def test_force_helper_rejects_missing_path(self):
+        result = subgen.queue_single_forced_file("")
+        assert result["status"] == "error"
