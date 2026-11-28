@@ -20,17 +20,30 @@ if not shutil.which("ffmpeg"):
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 
+_REAL_MODULES = {}  # every real av/av.*/ffmpeg/ffmpeg.* module, installed into sys.modules by the env fixture
+
+
 def _import_real(name):
-    saved = sys.modules.pop(name, None)
+    """Import the real package that conftest replaces with MagicMock, without leaving it in sys.modules.
+
+    Submodules (av.stream, ...) are purged first and removed afterwards, so each test module gets
+    a fully consistent real package (a stale cached av.stream would leave the fresh `av` without
+    a `stream` attribute) and no real submodules leak into other test modules.
+    """
+    def family():
+        return [k for k in sys.modules if k == name or k.startswith(name + ".")]
+
+    saved = {k: sys.modules.pop(k) for k in family()}
     try:
-        return importlib.import_module(name)
+        module = importlib.import_module(name)
+        _REAL_MODULES.update({k: sys.modules[k] for k in family()})
+        return module
     except ImportError:
         return None
     finally:
-        if saved is not None:
-            sys.modules[name] = saved
-        else:
-            sys.modules.pop(name, None)
+        for k in family():
+            del sys.modules[k]
+        sys.modules.update(saved)
 
 
 real_av = _import_real("av")
@@ -66,7 +79,8 @@ def _media(path, audio=True):
 def env(monkeypatch):
     monkeypatch.setattr(subgen, "av", real_av)
     monkeypatch.setattr(subgen, "ffmpeg", real_ffmpeg)
-    monkeypatch.setitem(sys.modules, "av", real_av)
+    for mod_name, mod in _REAL_MODULES.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod)
     q = _NoWorkerQueue()
     monkeypatch.setattr(subgen, "task_queue", q)
     monkeypatch.setattr(subgen, "use_path_mapping", False)
