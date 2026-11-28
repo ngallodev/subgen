@@ -60,7 +60,7 @@ def test_queued_jobs_restored_in_order_with_enums(tmp_path):
     jobs = _drain(q2)
     assert [t["path"] for t in jobs] == paths
     assert jobs[0]["force_language"] is LanguageCode.FRENCH
-    assert jobs[0]["audio_tracks"][0]["language"] is LanguageCode.NONE
+    assert "audio_tracks" not in jobs[0]  # stale probe data is not journaled
 
 
 def test_finished_jobs_are_not_restored(tmp_path):
@@ -173,3 +173,33 @@ def test_disabled_creates_no_file(tmp_path, monkeypatch):
     fresh.put(_task("/m/a.mkv"))
     assert fresh.journal is None
     assert list(tmp_path.iterdir()) == []
+
+
+def test_tokens_not_stored_and_reinjected_from_env(tmp_path, monkeypatch):
+    db = tmp_path / "q.db"
+    q, j = _queue(db)
+    q.put(_task("/m/a.mkv", plex_item_id="42", plex_server="http://plex.invalid:32400", plex_token="SECRET-P"))
+    q.put(_task("/m/b.mkv", jellyfin_item_id="j1", jellyfin_server="http://jf.invalid", jellyfin_token="SECRET-J"))
+    j._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    j._db.close()
+    raw = b"".join(f.read_bytes() for f in tmp_path.glob("q.db*"))
+    for secret in (b"SECRET-P", b"SECRET-J", b"plex.invalid", b"jf.invalid"):
+        assert secret not in raw
+
+    monkeypatch.setattr(subgen, "plextoken", "ENV-P")
+    monkeypatch.setattr(subgen, "plexserver", "http://env-plex")
+    monkeypatch.setattr(subgen, "jellyfintoken", "ENV-J")
+    monkeypatch.setattr(subgen, "jellyfinserver", "http://env-jf")
+    fresh = DeduplicatedQueue()
+    monkeypatch.setattr(subgen, "task_queue", fresh)
+    monkeypatch.setattr(subgen, "durable_queue_path", str(db))
+    monkeypatch.setattr(subgen, "transcribe_folders", None)
+
+    async def run():
+        async with subgen.lifespan(subgen.app):
+            pass
+    asyncio.run(run())
+    a, b = _drain(fresh)
+    assert (a["plex_token"], a["plex_server"], a["plex_item_id"]) == ("ENV-P", "http://env-plex", "42")
+    assert (b["jellyfin_token"], b["jellyfin_server"]) == ("ENV-J", "http://env-jf")
+    assert "audio_tracks" not in a

@@ -8,6 +8,7 @@ import uuid
 from language_code import LanguageCode
 
 SCHEMA_VERSION = 1
+STRIP_KEYS = frozenset({"audio_tracks", "plex_token", "plex_server", "jellyfin_token", "jellyfin_server"})
 MAX_ATTEMPTS = 3  # restarts a job may be interrupted by before it is marked failed
 
 
@@ -27,7 +28,8 @@ def _hook(d):
 
 
 class JobJournal:
-    def __init__(self, db_path):
+    def __init__(self, db_path, strip_keys=STRIP_KEYS):
+        self.strip_keys = frozenset(strip_keys)  # never written to disk (secrets, stale probe data)
         self.run_id = uuid.uuid4().hex
         self._lock = threading.Lock()
         self._db = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None, timeout=10)
@@ -45,10 +47,10 @@ class JobJournal:
             raise
 
     @classmethod
-    def open(cls, db_path):
+    def open(cls, db_path, **kwargs):
         """Return a journal, or None (after logging an ERROR) if the file can't be used."""
         try:
-            return cls(db_path)
+            return cls(db_path, **kwargs)
         except Exception as e:
             logging.error(f"DURABLE_QUEUE_PATH {db_path} is unusable ({e}); running with the in-memory queue only.")
             return None
@@ -61,7 +63,7 @@ class JobJournal:
         """Journal a pending job. Returns True if a new row was written."""
         path = item["path"]
         try:
-            payload = json.dumps(item, default=_default)
+            payload = json.dumps({k: v for k, v in item.items() if k not in self.strip_keys}, default=_default)
             with self._lock:
                 self._db.execute("DELETE FROM jobs WHERE path=? AND state='failed'", (path,))
                 return self._db.execute(

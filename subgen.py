@@ -280,6 +280,11 @@ async def lifespan(app: FastAPI):
             restored = journal.recover()
             task_queue.journal = journal
             for job in restored:
+                # Tokens and server URLs are not journaled; the worker's metadata refresh needs them
+                if 'plex_item_id' in job:
+                    job.update(plex_server=plexserver, plex_token=plextoken)
+                if 'jellyfin_item_id' in job:
+                    job.update(jellyfin_server=jellyfinserver, jellyfin_token=jellyfintoken)
                 task_queue.put(job)
             if restored:
                 logging.info(f"Durable queue: restored {len(restored)} job(s) from {durable_queue_path}")
