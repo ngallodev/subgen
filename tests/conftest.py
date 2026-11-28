@@ -18,6 +18,7 @@ os.environ.setdefault("TRANSCRIBE_BACKEND", "faster-whisper")
 # Mock heavy dependencies that are not installed in CI
 # ---------------------------------------------------------------------------
 _MOCKED_MODULES = [
+    "stable_whisper",
     "faster_whisper",
     "torch",
     "av",
