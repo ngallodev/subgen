@@ -86,6 +86,7 @@ from fastapi.responses import StreamingResponse
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers.polling import PollingObserver as Observer
 
+from job_journal import JobJournal, is_journalable
 from language_code import LanguageCode
 
 
@@ -130,6 +131,7 @@ _whisper_threads_env = os.getenv('WHISPER_THREADS', '').strip()
 # faster-whisper keeps its historical default of 4; whisper.cpp sizes itself (see whispercpp_threads()).
 whisper_threads = int(_whisper_threads_env) if _whisper_threads_env.isdigit() else 4
 concurrent_transcriptions = int(os.getenv('CONCURRENT_TRANSCRIPTIONS', 2))
+durable_queue_path = os.getenv('DURABLE_QUEUE_PATH', '').strip()
 transcribe_device = os.getenv('TRANSCRIBE_DEVICE', 'cpu')
 
 # Processing Control - with backwards compatibility
@@ -272,6 +274,15 @@ AUDIO_EXTENSIONS = (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if durable_queue_path:
+        journal = JobJournal.open(durable_queue_path)
+        if journal:
+            restored = journal.recover()
+            task_queue.journal = journal
+            for job in restored:
+                task_queue.put(job)
+            if restored:
+                logging.info(f"Durable queue: restored {len(restored)} job(s) from {durable_queue_path}")
     if transcribe_folders:
         if skip_startup_scan:
             logging.info("SKIP_STARTUP_SCAN is enabled — skipping the startup scan of existing files.")
@@ -362,8 +373,13 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._queued = set()     # Tracks task IDs waiting in queue
         self._processing = set() # Tracks task IDs currently being handled
         self._lock = Lock()
+        self.journal = None  # JobJournal when DURABLE_QUEUE_PATH is set
 
     def put(self, item, block=True, timeout=None):
+        # Journal first, outside the queue lock; the journal ignores a path it already holds.
+        journaled = False
+        if self.journal and is_journalable(item) and not self.is_active(item["path"]):
+            journaled = self.journal.add(item)
         with self._lock:
             task_id = item["path"]
             if task_id not in self._queued and task_id not in self._processing:
@@ -375,7 +391,9 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 super().put((priority, time.time(), item), block, timeout)
                 self._queued.add(task_id)
                 return True
-            return False
+        if journaled:
+            self.journal.remove(item["path"])
+        return False
 
     def get(self, block=True, timeout=None):
         # PriorityQueue returns the tuple, we want just the item
@@ -384,12 +402,16 @@ class DeduplicatedQueue(queue.PriorityQueue):
             task_id = item["path"]
             self._queued.discard(task_id)
             self._processing.add(task_id)
+        if self.journal and is_journalable(item):
+            self.journal.mark_running(task_id)
         return item
 
     def mark_done(self, item):
         with self._lock:
             task_id = item["path"]
             self._processing.discard(task_id)
+        if self.journal and is_journalable(item):
+            self.journal.remove(task_id)
 
     def is_idle(self):
         with self._lock:
