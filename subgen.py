@@ -86,8 +86,8 @@ from fastapi.responses import StreamingResponse
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers.polling import PollingObserver as Observer
 
-from job_journal import JobJournal, is_journalable
 from language_code import LanguageCode
+from job_journal import JobJournal, is_journalable
 
 
 def convert_to_bool(in_bool):
