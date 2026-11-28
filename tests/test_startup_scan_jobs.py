@@ -68,11 +68,26 @@ def test_durable_jobs_allow_new_request_after_success(tmp_path):
         store.close()
 
 
+def test_durable_job_preserves_validated_unusual_extension_override(tmp_path):
+    source = tmp_path / "movie.media"
+    source.write_bytes(b"video")
+    store = DurableJobStore(str(tmp_path / "jobs.sqlite"))
+    try:
+        task = dict(_task(source), force=True, allow_unsupported_extension=True)
+        admitted = store.admit(task, force=True)
+        claimed = store.claim(admitted.job_id)
+
+        assert admitted.accepted is True
+        assert claimed["allow_unsupported_extension"] is True
+    finally:
+        store.close()
+
+
 def test_durable_language_detection_survives_restart_in_same_job(tmp_path):
     source = tmp_path / "movie.mkv"
     source.write_bytes(b"video")
     db = str(tmp_path / "jobs.sqlite")
-    task = dict(_task(source), type="detect_language", transcribe_or_translate="translate")
+    task = dict(_task(source), type="detect_language", transcribe_or_translate="translate", allow_unsupported_extension=True)
     store = DurableJobStore(db)
     try:
         admitted = store.admit(task, force=True)
@@ -95,6 +110,7 @@ def test_durable_language_detection_survives_restart_in_same_job(tmp_path):
         assert resumed["force_language"] == "jpn"
         assert resumed["policy_signature"] == "policy-v1"
         assert resumed["force"] is True
+        assert resumed["allow_unsupported_extension"] is True
     finally:
         recovered.close()
 

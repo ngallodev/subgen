@@ -1061,15 +1061,18 @@ def queue_single_forced_file(
     if transcription_type not in {"transcribe", "translate"}:
         return {"status": "error", "message": "transcription_type must be transcribe or translate"}
 
+    if not isinstance(allow_invalid, bool):
+        return {"status": "error", "message": "allow_invalid must be a boolean"}
+
     mapped_path = path_mapping(file_path)
-    if not allow_invalid:
-        if not os.path.exists(mapped_path):
-            return {"status": "error", "message": f"File not found: {mapped_path}"}
-        if not os.path.isfile(mapped_path):
-            return {"status": "error", "message": f"Path is not a file: {mapped_path}"}
-        base_name = os.path.basename(mapped_path)
-        if not (has_video_extension(base_name) or has_audio_extension(base_name)):
-            return {"status": "error", "message": f"Unsupported media file: {mapped_path}"}
+    if not os.path.exists(mapped_path):
+        return {"status": "error", "message": f"File not found: {mapped_path}"}
+    if not os.path.isfile(mapped_path):
+        return {"status": "error", "message": f"Path is not a file: {mapped_path}"}
+    base_name = os.path.basename(mapped_path)
+    supported_extension = has_video_extension(base_name) or has_audio_extension(base_name)
+    if not supported_extension and not allow_invalid:
+        return {"status": "error", "message": f"Unsupported media file: {mapped_path}"}
 
     force_language_code = LanguageCode.from_string(force_language) if force_language else LanguageCode.NONE
     return enqueue_media_job(
@@ -1077,7 +1080,8 @@ def queue_single_forced_file(
         transcription_type,
         force_language=force_language_code,
         force=True,
-        audio_tracks=audio_tracks,
+        audio_tracks=audio_tracks if supported_extension else None,
+        allow_unsupported_extension=bool(allow_invalid and not supported_extension),
     )
 
 
@@ -1379,6 +1383,7 @@ def transcription_worker():
                 task_type != "asr"
                 and not task.get("audio_content")
                 and isinstance(path, str)
+                and not task.get("allow_unsupported_extension")
                 and not (has_video_extension(os.path.basename(path)) or has_audio_extension(os.path.basename(path)))
             ):
                 raise SupersededJobError("Queued task has an unsupported media extension.")
@@ -2157,7 +2162,7 @@ def force_enqueue(payload: dict = Body(...)):
         transcription_type=payload.get("transcription_type"),
         force_language=payload.get("force_language"),
         audio_tracks=payload.get("audio_tracks"),
-        allow_invalid=bool(payload.get("allow_invalid", False)),
+        allow_invalid=payload.get("allow_invalid", False),
     )
 
 # ============================================================================

@@ -82,6 +82,7 @@ def _as_plain_task(task: dict[str, Any]) -> dict[str, Any]:
         "audio_tracks": tracks,
         "mtime": int(task.get("mtime", 0) or 0),
         "force": bool(task.get("force", False)),
+        "allow_unsupported_extension": task.get("allow_unsupported_extension") is True,
         "policy_signature": str(task.get("policy_signature") or ""),
     }
 

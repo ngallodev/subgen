@@ -290,3 +290,91 @@ class TestForceQueueing:
     def test_force_helper_rejects_missing_path(self):
         result = subgen.queue_single_forced_file("")
         assert result["status"] == "error"
+
+    def test_force_helper_requires_boolean_allow_invalid(self, tmp_path):
+        media = tmp_path / "movie.mkv"
+        media.touch()
+        result = subgen.queue_single_forced_file(str(media), allow_invalid="false")
+        assert result["status"] == "error"
+
+    def test_allow_invalid_still_probes_unusual_extension(self, monkeypatch, tmp_path):
+        media = tmp_path / "movie.media"
+        media.touch()
+        probes = []
+        expected_tracks = [{"language": subgen.LanguageCode.ENGLISH, "default": True}]
+        monkeypatch.setattr(subgen, "get_audio_tracks", lambda path: probes.append(path) or expected_tracks)
+        monkeypatch.setattr(subgen, "should_whisper_detect_audio_language", False)
+        monkeypatch.setattr(subgen.task_queue, "put_with_result", lambda *args, **kwargs: {"queued": True, "status": "queued"})
+
+        result = subgen.queue_single_forced_file(
+            str(media),
+            force_language="eng",
+            audio_tracks=expected_tracks,
+            allow_invalid=True,
+        )
+
+        assert result["status"] == "queued"
+        assert probes == [str(media)]
+
+
+def test_legacy_scan_ignores_metadata_and_subtitle_files(monkeypatch, tmp_path):
+    media = tmp_path / "movie.mkv"
+    media.touch()
+    (tmp_path / "movie.info.json").touch()
+    (tmp_path / "movie.description").touch()
+    (tmp_path / "movie.srt").touch()
+    queued = []
+    monkeypatch.setattr(subgen, "skip_startup_scan", False)
+    monkeypatch.setattr(subgen, "monitor", False)
+    monkeypatch.setattr(subgen, "find_skip_marker", lambda *args, **kwargs: None)
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args, **kwargs: queued.append(path) or True)
+
+    summary = subgen._legacy_startup_scan_existing(str(tmp_path))
+
+    assert queued == [str(media)]
+    assert summary["files_found"] == 4
+    assert summary["unsupported_files"] == 3
+
+
+def test_shared_planner_rejects_unsupported_extension_before_probe():
+    probe_calls = []
+    deps = StartupScanDependencies(
+        task_queue=type("Queue", (), {"is_active": staticmethod(lambda path: False)})(),
+        is_supported_media_file=lambda path: path.lower().endswith((".mp4", ".mkv")),
+        get_audio_tracks=lambda path: probe_calls.append(path),
+    )
+
+    plan = prepare_media_queue_job(deps, "/media/movie.info.json", "transcribe", None)
+
+    assert plan["status"] == "skip"
+    assert plan["reason"] == "unsupported_media"
+    assert probe_calls == []
+    assert "task" not in plan
+
+
+def test_shared_planner_does_not_queue_any_probe_exception():
+    def fail_probe(path):
+        raise RuntimeError("temporary share read failure")
+
+    deps = StartupScanDependencies(
+        task_queue=type("Queue", (), {"is_active": staticmethod(lambda path: False)})(),
+        is_supported_media_file=lambda path: path.lower().endswith(".mkv"),
+        get_audio_tracks=fail_probe,
+    )
+
+    plan = prepare_media_queue_job(deps, "/media/movie.mkv", "transcribe", None)
+
+    assert plan["status"] == "probe_error"
+    assert plan["reason"] == "media_probe_error"
+    assert "task" not in plan
+
+
+def test_cached_queue_rejects_unvalidated_retryable_row():
+    queued = []
+    deps = StartupScanDependencies(
+        task_queue=type("Queue", (), {"is_active": staticmethod(lambda path: False), "put": lambda self, task: queued.append(task)})(),
+        is_supported_media_file=lambda path: path.lower().endswith(".mkv"),
+    )
+
+    assert queue_cached_job(deps, "/media/movie.mkv", {"decision": "retryable_error", "audio_tracks_json": "[]"}) is False
+    assert queued == []

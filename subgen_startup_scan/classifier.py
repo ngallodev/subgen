@@ -35,6 +35,7 @@ def prepare_media_queue_job(
     audio_tracks=None,
     subtitle_rows=None,
     current_sidecar_state: str | None = None,
+    allow_unsupported_extension: bool = False,
     **task_kwargs,
 ):
     trace = _planner_trace(deps.startup_scan_planner_trace_logging)
@@ -43,8 +44,11 @@ def prepare_media_queue_job(
         for key, value in task_kwargs.items()
         if key not in {"path", "type", "transcribe_or_translate", "force_language", "audio_tracks", "force"}
     }
+    if allow_unsupported_extension:
+        metadata_kwargs["allow_unsupported_extension"] = True
+
     started_at = time.perf_counter()
-    if deps.is_supported_media_file and not deps.is_supported_media_file(file_path):
+    if deps.is_supported_media_file and not deps.is_supported_media_file(file_path) and not allow_unsupported_extension:
         if trace is not None:
             trace["active_check_ms"] = (time.perf_counter() - started_at) * 1000
         return {
@@ -57,8 +61,14 @@ def prepare_media_queue_job(
     queue_status = None
     status_checker = getattr(deps.task_queue, "get_path_status", None)
     if status_checker:
-        queue_status = status_checker(file_path)
-    elif deps.task_queue.is_active(file_path):
+        allow_pending_durable_promotion = bool(
+            force and getattr(deps.task_queue, "supports_durable_jobs", False)
+        )
+        queue_status = status_checker(
+            file_path,
+            include_queued=not allow_pending_durable_promotion,
+        )
+    elif not force and deps.task_queue.is_active(file_path):
         queue_status = "already_active"
 
     if queue_status:
