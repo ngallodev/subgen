@@ -78,6 +78,7 @@ from fastapi import (
     File,
     Form,
     Header,
+    HTTPException,
     Query,
     Request,
     UploadFile,
@@ -1164,6 +1165,36 @@ def batch(
         forceLanguage: Union[str, None] = Query(default=None)
 ):
     return transcribe_existing(directory, LanguageCode.from_string(forceLanguage))
+
+@app.post("/force")
+def force(
+        file: str = Query(...),
+        forceLanguage: Union[str, None] = Query(default=None),
+        task: Union[str, None] = Query(default=None, json_schema_extra={"enum": ["transcribe", "translate"]})
+):
+    """Queue one media file for transcription, bypassing skip rules and .subgen_skip.
+    Overwrites subgen's own output subtitle file if it already exists."""
+    if not isinstance(file, str) or not file.strip():
+        raise HTTPException(status_code=400, detail="file must be a non-empty path")
+    if task is None:
+        task = transcribe_or_translate
+    if task not in ("transcribe", "translate"):
+        raise HTTPException(status_code=400, detail="task must be 'transcribe' or 'translate'")
+    file = path_mapping(file)
+    if not os.path.exists(file):
+        raise HTTPException(status_code=404, detail=f"File not found: {file}")
+    if not os.path.isfile(file):
+        raise HTTPException(status_code=400, detail=f"Not a regular file: {file}")
+    if not (has_video_extension(file) or has_audio_extension(file)):
+        raise HTTPException(status_code=400, detail=f"Not a video or audio file extension: {file}")
+    if not has_audio(file):
+        raise HTTPException(status_code=422, detail=f"No usable audio stream in: {file}")
+    if task_queue.is_active(file):
+        raise HTTPException(status_code=409, detail=f"Already queued or processing: {file}")
+    language = LanguageCode.from_string(forceLanguage)
+    if not gen_subtitles_queue(file, task, language, force=True):
+        raise HTTPException(status_code=409, detail=f"Could not queue (already queued or no audio): {file}")
+    return {"queued": True, "file": file, "task": task, "language": language.to_iso_639_1() if language else None}
 
 # ============================================================================
 # REFACTORED /ASR ENDPOINT WITH HASH-BASED DEDUPLICATION AND BLOCKING
@@ -2875,7 +2906,8 @@ def find_default_audio_track_language(audio_tracks):
             return track['language']
     return None
     
-def gen_subtitles_queue(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, **task_kwargs) -> bool:
+def gen_subtitles_queue(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, force: bool = False, **task_kwargs) -> bool:
+    """force=True bypasses should_skip_file (used by /force). Nothing after queueing re-checks skip rules."""
     global task_queue
 
     # Check if this file is already in the queue or being processed
@@ -2893,7 +2925,7 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
 
     force_language = choose_transcribe_language(file_path, force_language, audio_tracks=audio_tracks)
 
-    if should_skip_file(file_path, force_language, audio_langs=audio_langs):
+    if not force and should_skip_file(file_path, force_language, audio_langs=audio_langs):
         return False
 
     # Detect audio language via Whisper if no language is known and detection is enabled

@@ -227,6 +227,17 @@ Create two separate Webhooks in Tautulli pointing to `http://<your-ip>:9000/taut
 *   **Data (JSON):** 
     > `{"event": "added", "file": "{file}", "filename": "{filename}", "mediatype": "{media_type}"}`
 
+### 🔴 Manual: `/batch` and `/force`
+Open `http://subgen_ip:9000/docs` to call these by hand. `/batch` takes a file or folder and applies the normal skip rules.
+
+`/force` queues **one** media file and ignores the skip rules (existing subtitles, `SKIP_*` settings, `.subgen_skip`). Use it to regenerate a subtitle. `task` (`transcribe` or `translate`) and `forceLanguage` are optional.
+```
+curl -X POST "http://subgen_ip:9000/force?file=/media/Movie/Movie.mkv&forceLanguage=en"
+```
+The result is written to subgen's usual subtitle name (for example `Movie.subgen.en.srt`, depending on your naming settings) and **overwrites** a file with that name. Other subtitles are left alone. It returns 404 for a missing file, 400 for a non-media file or bad `task`, 422 if there is no audio, and 409 if the file is already queued.
+
+Like every subgen endpoint, `/force` has no authentication. Don't expose port 9000 to the internet.
+
 ---
 
 ## ⚙️ Configuration (Environment Variables)
