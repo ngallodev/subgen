@@ -109,7 +109,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -U -r /requirements.whispercpp.txt
 
 WORKDIR /subgen
-COPY launcher.py subgen.py language_code.py /subgen/
+COPY *.py /subgen/
 
 RUN mkdir -p /cache/models && chmod 777 /cache
 
