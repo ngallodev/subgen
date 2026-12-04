@@ -1,4 +1,4 @@
-subgen_version = '2026.11.5'
+subgen_version = '2026.12.1'
 
 """
 ENVIRONMENT VARIABLES DOCUMENTATION
@@ -2203,10 +2203,13 @@ def whispercpp_threads() -> int:
     WHISPER_THREADS wins when set. Otherwise share the available cores between the
     CONCURRENT_TRANSCRIPTIONS jobs (min 4, max 16). On a 24-core CPU, one job on 16 threads
     ran 2.4x faster than on the old fixed 4; with a GPU the setting barely matters.
+    The floor of 4 never exceeds the cores there are: on a 1-core machine 4 threads made the
+    speech check (Silero) about 3x slower than 1 thread.
     """
     if _whisper_threads_env.isdigit():
         return int(_whisper_threads_env)
-    return max(4, min(16, _available_cpus() // max(1, concurrent_transcriptions)))
+    cpus = _available_cpus()
+    return max(min(4, cpus), min(16, cpus // max(1, concurrent_transcriptions)))
 
 
 def _whispercpp_base_cmd(model_path: str, audio_path: str, output_prefix: str) -> list:
@@ -3118,47 +3121,51 @@ class _ProbeCache:
             })
         return {"streams": streams}
 
-    def get_facts(self, path: str, probe):
+    def get_facts(self, path: str, probe, speculative: bool = False):
         """
         Return {'streams': [...]} for path, probing with `probe(path)` (ffmpeg.probe) on a miss.
-        Returns None if the file cannot be stat'ed or probed.
+        Returns None if the file cannot be stat'ed or probed. speculative=True is for prefetch: it
+        skips a file another thread is already probing and logs failures at debug level, since the
+        real lookup retries and reports them.
         """
+        log_failure = logging.debug if speculative else logging.warning
         try:
             st = os.stat(path)
             size, mtime_ns = st.st_size, st.st_mtime_ns
         except OSError as e:
-            logging.warning(f"Could not stat {path}: {e}")
+            log_failure(f"Could not stat {path}: {e}")
             return None
 
-        with self._lock:
-            hit = self._memo.get(path)
-            if hit and hit[0] == size and hit[1] == mtime_ns:
-                self._memo.move_to_end(path)
-                return hit[2]
-            db = self._get_db()
-            if db is not None:
-                try:
-                    row = db.execute("SELECT size, mtime_ns, facts FROM probe WHERE path=?", (path,)).fetchone()
-                    if row and row[0] == size and row[1] == mtime_ns:
-                        facts = json.loads(row[2])
-                        self._remember(path, size, mtime_ns, facts)
-                        return facts
-                except Exception as e:
-                    self._disable_db(e)
-
-        # Several threads can ask for the same path (scan prefetch vs. the decision loop). Let one
-        # probe and the others wait for it, then re-check the cache; if it failed they probe themselves.
-        with self._lock:
-            waiting_on = self._inflight.get(path)
-            if waiting_on is None:
-                self._inflight[path] = done = threading.Event()
-        if waiting_on is not None:
-            waiting_on.wait()
+        # Several threads can ask for the same path (scan prefetch vs. the decision loop). One probes
+        # and the others wait for it, then look again; looking up and claiming under one lock means
+        # no caller starts a second probe after the first has stored its result. A caller waits for
+        # at most one probe: if that one failed, it retries straight away like everyone else.
+        waited = False
+        while True:
             with self._lock:
                 hit = self._memo.get(path)
                 if hit and hit[0] == size and hit[1] == mtime_ns:
+                    self._memo.move_to_end(path)
                     return hit[2]
-            done = None
+                db = self._get_db()
+                if db is not None:
+                    try:
+                        row = db.execute("SELECT size, mtime_ns, facts FROM probe WHERE path=?", (path,)).fetchone()
+                        if row and row[0] == size and row[1] == mtime_ns:
+                            facts = json.loads(row[2])
+                            self._remember(path, size, mtime_ns, facts)
+                            return facts
+                    except Exception as e:
+                        self._disable_db(e)
+                waiting_on = self._inflight.get(path)
+                if waiting_on is None or waited:
+                    done = threading.Event()
+                    self._inflight.setdefault(path, done)
+                    break
+                if speculative:
+                    return None
+            waiting_on.wait()
+            waited = True
 
         try:
             try:
@@ -3169,7 +3176,7 @@ class _ProbeCache:
                     cause = stderr.decode(errors="replace").strip().splitlines()[-1][-300:]
                 else:
                     cause = f"{type(e).__name__}: {e}"
-                logging.warning(f"Probe failed for {path}, not caching: {cause}")
+                log_failure(f"Probe failed for {path}, not caching: {cause}")
                 return None
 
             with self._lock:
@@ -3183,10 +3190,10 @@ class _ProbeCache:
                         self._disable_db(e)
             return facts
         finally:
-            if done is not None:
-                with self._lock:
-                    self._inflight.pop(path, None)
-                done.set()
+            with self._lock:
+                if self._inflight.get(path) is done:
+                    del self._inflight[path]
+            done.set()
 
     def _remember(self, path, size, mtime_ns, facts) -> None:
         self._memo[path] = (size, mtime_ns, facts)
@@ -4110,7 +4117,8 @@ def _walk_with_prefetch(path, onerror, workers):
                 submitted = 0
                 for file in files:
                     if has_video_extension(file) or has_audio_extension(file):
-                        pool.submit(probe_cache.get_facts, path_mapping(os.path.join(root, file)), ffmpeg.probe)
+                        pool.submit(probe_cache.get_facts, path_mapping(os.path.join(root, file)), ffmpeg.probe,
+                                    speculative=True)
                         submitted += 1
                 pending.append((root, files, submitted))
                 ahead += submitted

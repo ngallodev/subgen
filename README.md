@@ -1,7 +1,10 @@
 # Subgen
 
 [![Donate](https://img.shields.io/badge/Donate-PayPal-green.svg)](https://www.paypal.com/donate/?hosted_button_id=SU4QQP6LH5PF6)
-<img src="https://raw.githubusercontent.com/McCloudS/subgen/main/icon.png" width="200">
+<img src="icon.svg" width="200" alt="Subgen">
+
+> [!TIP]
+> **No GPU? No problem.** [mermeow](https://mermeow.com) is a hosted Bazarr Whisper provider built on Subgen. Paste one URL into Bazarr and get subtitles without running anything yourself. Free hours to try it, and it helps fund Subgen. [More below](#mermeow).
 
 <details>
 <summary><strong>Updates:</strong></summary>
@@ -103,6 +106,19 @@ It is designed to integrate perfectly with **Bazarr** (as a Whisper Provider), o
 
 ## 🤔 Why?
 Some shows just won't have subtitles available, or embedded H265 subtitles might be wildly out of sync. This gap-fills everything else by generating highly accurate subtitles locally on your own hardware. 
+
+---
+
+<a id="mermeow"></a>
+## ☁️ No GPU? Try mermeow
+Don't have the hardware to run Whisper yourself, or don't want another container to keep running? [mermeow](https://mermeow.com) is a hosted Bazarr Whisper provider I run, built on Subgen's subtitle pipeline: the same line splitting, Netflix-style pacing and hallucination filtering you get here.
+
+* **Nothing to install:** paste your personal mermeow URL into Bazarr's Whisper provider and you're done.
+* **Fast:** Whisper large-v3-turbo runs in the cloud. An hour of audio is usually transcribed in about 20 seconds; most of the wait is Bazarr extracting and uploading the audio.
+* **Try it free:** sign in with GitHub for free hours, then add more with a monthly or one-time GitHub sponsorship.
+* **Supports Subgen:** it helps fund the time I put into this project.
+
+mermeow only works through Bazarr (no Plex, Jellyfin, Emby or Tautulli webhooks). Only the audio Bazarr sends is uploaded, and it's deleted when the job finishes. Subgen itself stays free and open source, and running it on your own hardware is still the main way to use it.
 
 ---
 
@@ -241,7 +257,7 @@ Create two separate Webhooks in Tautulli pointing to `http://<your-ip>:9000/taut
 | `TRANSCRIBE_DEVICE` | `cpu` | faster-whisper only (standalone installs): `cpu`, `gpu`, or `cuda`. whisper.cpp uses a GPU automatically; see `WHISPER_CPP_DEVICE`. |
 | `WHISPER_MODEL` | `medium` | Model to use: `tiny`, `base`, `small`, `medium`, `large-v3`, `distil-large-v3`, `large-v3-turbo`, quantized versions like `large-v3-turbo-q5_0`, etc. See [Choosing a model](#-choosing-a-model). **`large-v3-turbo` does not support translation** (fine-tuned on transcription only) — use `large-v3` if `TRANSCRIBE_OR_TRANSLATE=translate`. |
 | `CONCURRENT_TRANSCRIPTIONS` | `2` | Number of files to process in parallel. With whisper.cpp each one loads its own copy of the model, so memory grows with this number. See [Speed, memory and concurrent transcriptions](#-speed-memory-and-concurrent-transcriptions). |
-| `WHISPER_THREADS` | *auto* / `4` | CPU threads per transcription. whisper.cpp: unset means the CPU cores are shared between `CONCURRENT_TRANSCRIPTIONS` (between 4 and 16 each). faster-whisper: `4`. |
+| `WHISPER_THREADS` | *auto* / `4` | CPU threads per transcription. whisper.cpp: unset means the CPU cores are shared between `CONCURRENT_TRANSCRIPTIONS` (between 4 and 16 each, never more than the machine has cores). faster-whisper: `4`. |
 | `COMPUTE_TYPE` | `auto` | faster-whisper only. Precision quantization mapping (e.g., `float16`, `int8`). See [CTranslate2 docs](https://github.com/OpenNMT/CTranslate2/blob/master/docs/quantization.md). With whisper.cpp, pick a quantized model instead (e.g. `large-v3-turbo-q5_0`). |
 | `CLEAR_VRAM_ON_COMPLETE` | `True` | Do garbage collection and clear the model from VRAM when the queue is empty. |
 | `MODEL_CLEANUP_DELAY` | `30` | Seconds to wait before clearing the Whisper model from memory. |

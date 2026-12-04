@@ -1,5 +1,6 @@
 numpy
-fastapi
+# Match requirements-test.txt: FastAPI 0.165.1 fails with Starlette 1.10 on every request.
+fastapi<0.117
 requests
 uvicorn
 python-multipart
