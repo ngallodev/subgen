@@ -116,17 +116,26 @@ The pack times on `dev` spread out because watchdog runs callbacks one at a time
 
 This is the slowest setup we tested: a Windows 10 machine on the network, writing to a Samba share on a ZFS pool of 2.5" 5400rpm laptop drives. Its numbers are the high end. The slowness comes from the share, not from subgen.
 
-The `dev` column is from an earlier run of this script, before the large-file and season-pack cases were added.
+Same command for both (`--stop-test --big-gb 3 --pack 12 --stage-dir ...`). `dev` is f73de09 and "after" is 45d4dc0. The season packs were run on 05f01e6, the commit before the lock check. The lock check only adds one file open before a file is queued.
 
 | | `dev` | after |
 |---|---|---|
-| 3 copies at once, queued after the copy ended | 10.1–16.8s | 17.6–17.7s |
+| 3 copies at once, queued after the copy ended | one 1.7s **before** its copy ended; the others 5.5s and 12.6s after | 17.6–17.7s |
 | redundant admissions during those copies | 0 | 0 |
-| rsync (temp name + rename) | not queued within 240s | 15.1s |
+| rsync (temp name + rename) | 32.2s | 15.1s |
 | `.part` renamed in the same folder | not queued within 240s | 16.2s |
-| file after an `.srt` and a new folder | 21.0s | 16.4s |
-| threads after 5 `/batch` calls | 7 → 13 | 11 → 12 |
+| deleted mid-copy / `.subgen_skip` folder | not queued / not queued | not queued / not queued |
+| file after an `.srt` and a new folder | 13.7s | 16.4s |
+| 3 GB file (`cmd /c copy`, 26s) | 3.3s, after a failed probe mid-copy | 16.9s |
+| 12 files copied into a new folder | 18.6–213.4s | 65.5–90.3s |
+| 12 files renamed in from an unwatched folder | 94.4–173.0s | 145.0–146.0s |
+| threads after 5 `/batch` calls | 8 → 19 | 11 → 12 |
+| `docker stop` | 1.5s | 2.6s |
 
-A 3 GB file copied with `cmd /c copy` took 26s, and its full size was visible inside the container 25.4s before the copy ended. With the change, the watcher found it still locked by the copy, waited again, and queued it 16.9s after the copy ended.
+The early copy on `dev` was transcribed while it was still being copied. When the copy finished, `dev` saw the file again and skipped it because subtitles already existed, so the finished file kept subtitles made while it was still being copied. An earlier `dev` run on the same machine queued its three copies 10.1–16.8s after they ended and never queued the rsync file, so `dev`'s results here vary from run to run.
 
-The "after" settle window is 15s by default (`WATCH_SETTLE_SECONDS`), so about 16 to 17s after the last change is the expected time. `dev` is faster on a plain copy because it waits 5s and then queues the file as soon as two size checks 2s apart agree. The first version of these changes used a 5s window too, and on this share it queued files that were still being copied: the share shows a copy's writes in bursts, and one copy's size stood still for 5.1s while the host was still writing. That is why the window is longer.
+The 3 GB copy set the file to its full size 25.6s before the copy ended, so the size alone couldn't show that it was still being written. On this share the file stayed locked while the copy ran. `dev` tried to probe it mid-copy, the probe failed with "Device or resource busy", and `dev` dropped it. It was queued 3.3s after the copy ended, when the end of the copy produced another change event for the file. With the change, the watcher opens each file before queueing it, finds the lock, and waits another window.
+
+The pack rows are hard to compare, because both versions were transcribing the 3 GB file at the time, and subgen's ffmpeg read it over the same share for almost 4 minutes. In the "after" run that delayed the watcher's scans: it saw the copied pack about 40s late and the moved pack about 2 minutes late, then queued each file 15–16s after it saw it. On `dev`, the copied pack overlapped the read and the moved pack came entirely after it. `dev`'s files are also queued one at a time, behind each callback's wait of 7s or more.
+
+The "after" settle window is 15s by default (`WATCH_SETTLE_SECONDS`), so about 16 to 17s after the last change is the expected time. `dev` is often faster because it waits 5s and then queues the file as soon as two size checks 2s apart agree. On this share that is too short: the share shows a copy's writes in bursts, and one copy's size stood still for 5.1s while the host was still writing. The first version of these changes had a 5s window and queued files mid-copy here, which is why the window is longer.
