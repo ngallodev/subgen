@@ -132,7 +132,7 @@ def wait_for_watcher():
     while True:
         full = subprocess.run(["docker", "logs", args.container], capture_output=True, text=True)
         text = full.stdout + full.stderr
-        roots = [r.strip().rstrip("/") for r in re.findall(r"Watching for new files in (.+)$", text, re.M)]
+        roots = [r.strip().rstrip("/") for r in re.findall(r"Watching for new files in (.+?)(?: \([\w ]+, [^()]*\))?$", text, re.M)]
         if roots:
             ok = any(target == r or target.startswith(r + "/") for r in roots)
         else:  # code without per-folder lines only logs this once, after the startup scan
