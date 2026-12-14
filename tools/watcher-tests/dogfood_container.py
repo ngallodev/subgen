@@ -62,12 +62,12 @@ results = []
 
 
 def sh(*cmd, **kw):
-    return subprocess.run(cmd, check=True, capture_output=True, text=True, **kw).stdout
+    return subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw).stdout
 
 
 def logs(timestamps=False):
     cmd = ["docker", "logs", "--since", since] + (["--timestamps"] if timestamps else []) + [args.container]
-    out = subprocess.run(cmd, capture_output=True, text=True)
+    out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return out.stdout + out.stderr
 
 
@@ -130,7 +130,7 @@ def wait_for_watcher():
     target = args.container_dir.rstrip("/")
     deadline = time.time() + args.ready_timeout
     while True:
-        full = subprocess.run(["docker", "logs", args.container], capture_output=True, text=True)
+        full = subprocess.run(["docker", "logs", args.container], capture_output=True, text=True, encoding="utf-8", errors="replace")
         text = full.stdout + full.stderr
         roots = [r.strip().rstrip("/") for r in re.findall(r"Watching for new files in (.+?)(?: \([\w ]+, [^()]*\))?$", text, re.M)]
         if roots:
@@ -170,7 +170,7 @@ while time.time() - t0 < limit:
 def sample_sizes(ctr_path, final, limit):
     """Start a sampler in the container that prints "<time> <size>" each time the size it sees changes."""
     return subprocess.Popen(["docker", "exec", args.container, "python3", "-c", SAMPLER, ctr_path,
-                             str(final), str(limit)], stdout=subprocess.PIPE, text=True)
+                             str(final), str(limit)], stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
 
 
 def longest_pause(lines, final):
