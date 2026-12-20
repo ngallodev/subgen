@@ -464,6 +464,21 @@ class TestLockSplitAndStats:
         assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv", "/tv/b.mkv"]
         assert q.stats()["persist_writes"] == 2  # the seed write plus the successful retry
 
+    def test_unwritable_path_accepts_counts_and_recovers(self, tmp_path):
+        blocker = tmp_path / "blocked"
+        blocker.write_text("a regular file, so the queue directory can't be created")
+        f = blocker / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        assert q.put(_task("/tv/a.mkv")) is True
+        assert q.put(_task("/tv/b.mkv")) is True
+        assert q.stats()["persist_failures"] == 2
+        assert q.flush() is False
+        blocker.unlink()
+        blocker.mkdir()
+        assert q.put(_task("/tv/c.mkv")) is True
+        assert q.flush() is True
+        assert sorted(r["path"] for r in json.loads(f.read_text())) == ["/tv/a.mkv", "/tv/b.mkv", "/tv/c.mkv"]
+
     def test_concurrent_producers_converge_on_disk(self, tmp_path):
         f = tmp_path / "queue.json"
         q = DeduplicatedQueue(persist_path=str(f))

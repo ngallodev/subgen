@@ -477,7 +477,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_generation = 0
         self._persist_write_lock = Lock()  # one writer at a time, outside _lock
         self._stats = {"admitted": 0, "rejected": 0, "dequeued": 0, "completed": 0,
-                       "handoffs": 0, "persist_writes": 0}
+                       "handoffs": 0, "persist_writes": 0, "persist_failures": 0}
         # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
         # that arrives first (watcher, HTTP request) rewrites the file with them still in it.
         self._saved = self._read_saved()
@@ -550,6 +550,8 @@ class DeduplicatedQueue(queue.PriorityQueue):
             os.replace(tmp, self._persist_path)
             return True
         except Exception as e:
+            with self._lock:
+                self._stats["persist_failures"] += 1
             if not self._persist_warned:
                 logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
                 self._persist_warned = True
@@ -603,6 +605,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
         return self._persisted.pop(task_id, None) is not None
 
     def put(self, item, block=True, timeout=None):
+        """Queue a file job. True means accepted in memory and not a duplicate of an active job.
+
+        The job is durable once a snapshot write succeeds. A failed write logs a warning,
+        counts in persist_failures, and is retried by the next put, mark_done or flush.
+        """
         with self._lock:
             task_id = item["path"]
             if task_id in self._queued or task_id in self._processing:
@@ -620,6 +627,9 @@ class DeduplicatedQueue(queue.PriorityQueue):
         Runs under one _lock hold, so join-or-start is atomic: a request can never be
         refused by dedupe and then wait on an event nobody will signal. The job owns
         the container for its whole lifetime; waiters never remove it.
+
+        Acceptance follows put(): the returned container means the job is queued in
+        memory, and it is durable once a snapshot write succeeds (see put()).
         """
         with self._lock:
             task_id = item["path"]
