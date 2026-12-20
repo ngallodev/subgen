@@ -3509,6 +3509,9 @@ def _planned_subtitle_exists(file_path: str, language: LanguageCode) -> bool:
         return True
     if planned.endswith(".lrc"):
         return False  # the job writes LRC; an existing SRT does not cover it
+    # Translate mode always writes English, as should_skip_file() assumes.
+    if transcribe_or_translate == 'translate':
+        language = LanguageCode.ENGLISH
     # The writer names the SRT from the language the backend detects, which can
     # differ from the requested one, so also accept a sidecar in this language.
     return has_external_subtitle_in_language(

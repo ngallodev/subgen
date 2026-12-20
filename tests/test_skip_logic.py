@@ -403,3 +403,20 @@ class TestPlannedSubtitleRecheck:
         song.touch()
         (tmp_path / "song.en.srt").touch()
         assert subgen._planned_subtitle_exists(str(song), LanguageCode.ENGLISH) is False
+
+    def test_translate_ignores_source_language_sidecar(self, monkeypatch, tmp_path):
+        # Translate writes English, so a source-language SRT must not cover the queued job.
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "transcribe_or_translate", "translate")
+        video = tmp_path / "show.mkv"
+        video.touch()
+        (tmp_path / "show.de.srt").touch()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.GERMAN) is False
+
+    def test_translate_counts_english_sidecar(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "transcribe_or_translate", "translate")
+        video = tmp_path / "show.mkv"
+        video.touch()
+        (tmp_path / "show.en.srt").touch()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.FRENCH) is True
