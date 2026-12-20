@@ -233,6 +233,8 @@ detect_language_length = int(os.getenv('DETECT_LANGUAGE_LENGTH', 30))
 detect_language_offset = int(os.getenv('DETECT_LANGUAGE_OFFSET', 90))
 model_cleanup_delay = int(os.getenv('MODEL_CLEANUP_DELAY', 30))
 asr_timeout = int(os.getenv('ASR_TIMEOUT', 18000))
+# Seconds of queue wait that offsets one priority level. 0 keeps strict priority.
+queue_aging_seconds = int(os.getenv('QUEUE_AGING_SECONDS', 0) or 0)
 webhook_url_completed = os.getenv('WEBHOOK_URL_COMPLETED', '')
 
 # Skip Configuration - with backwards compatibility
@@ -411,6 +413,8 @@ _PERSIST_TYPES = ("transcribe", "detect_language")
 # Never written to disk: restore re-reads them from the current settings, so a saved
 # job cannot replay a stale credential after a configuration change.
 _SECRET_JOB_FIELDS = frozenset({'plex_token', 'jellyfin_token'})
+# Internal scheduling fields carried on the in-memory item only, never persisted.
+_INTERNAL_JOB_FIELDS = frozenset({'_arrival'})
 
 
 def _persist_record(item: dict):
@@ -423,6 +427,8 @@ def _persist_record(item: dict):
             continue  # re-probed when the job is queued again
         if k in _SECRET_JOB_FIELDS:
             continue  # re-resolved from the current settings on restore
+        if k in _INTERNAL_JOB_FIELDS:
+            continue  # scheduling state, meaningless after a restart
         if k == "force_language":
             v = v.to_iso_639_1() if isinstance(v, LanguageCode) and v else None
         if v is None or isinstance(v, (str, int, float, bool)):
@@ -435,11 +441,12 @@ class DeduplicatedQueue(queue.PriorityQueue):
 
     With persist_path, file-based jobs (queued or in progress) are written to that JSON file so
     restore_queue() can queue them again after a restart."""
-    def __init__(self, persist_path: str = None):
+    def __init__(self, persist_path: str = None, aging_seconds: float = None):
         super().__init__()
         self._queued = set()     # Tracks task IDs waiting in queue
         self._processing = set() # Tracks task IDs currently being handled
         self._active_items = {}  # task ID -> job dict, queued or processing, until mark_done
+        self._aging_seconds = queue_aging_seconds if aging_seconds is None else aging_seconds
         self._lock = Lock()
         self._seq = 0
         self._persist_path = persist_path or None
@@ -489,11 +496,23 @@ class DeduplicatedQueue(queue.PriorityQueue):
         """Insert an accepted item and persist it. Caller holds _lock and owns task_id."""
         task_id = item["path"]
 
+        # Scheduling key, lower runs first. With W = 0 it is the lane alone (strict
+        # priority); with W > 0 it is lane * W + arrival, so an old job can overtake
+        # newer higher-priority arrivals. A tuple (lane, lane*W + arrival) would keep
+        # the lane primary and disable aging, hence the scalar key.
+        arrival = item.get("_arrival")
+        if arrival is None:
+            arrival = time.monotonic()
+            item["_arrival"] = arrival
+        key = self._priority(item)
+        if self._aging_seconds > 0:
+            key = key * self._aging_seconds + arrival
+
         # PriorityQueue needs a strictly unique tie-breaker so dicts are never
         # compared when consecutive puts share the same clock tick.
         seq = self._seq
         self._seq += 1
-        super().put((self._priority(item), seq, item), block, timeout)
+        super().put((key, seq, item), block, timeout)
         self._queued.add(task_id)
         self._active_items[task_id] = item
         rec = _persist_record(item) if self._persist_path else None
@@ -564,6 +583,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
         task_id = old_item["path"]
         if next_item["path"] != task_id:
             raise ValueError(f"handoff path mismatch: {task_id!r} -> {next_item['path']!r}")
+        # The follow-up inherits the wait of the stage it replaces, so detection
+        # time counts toward the file lane instead of restarting at the back.
+        if "_arrival" not in next_item:
+            inherited = old_item.get("_arrival")
+            next_item["_arrival"] = time.monotonic() if inherited is None else inherited
         with self._lock:
             removed = self._retire_locked(old_item)
             if task_id in self._queued or task_id in self._processing:
