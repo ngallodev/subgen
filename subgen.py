@@ -354,10 +354,43 @@ class TaskResult:
         """Block until result is ready. Returns True if completed, False if timeout."""
         return self.done.wait(timeout)
 
-# Dictionary to store task results keyed by task_id
-# Entries are cleaned up in /asr endpoint finally block to prevent unbounded growth
-task_results = {}
-task_results_lock = Lock()
+def _upload_task_key(kind: str, audio_hash: str, encode: bool) -> str:
+    """Queue identity for an uploaded-audio job.
+
+    Namespaced with a prefix so it can never collide with a local file path, and
+    includes everything that changes inference: task and language are inside
+    audio_hash, and encode selects decoded bytes versus raw PCM. The response
+    format and word timestamps are formatting-only; asr_task_worker ignores them.
+    """
+    return f"{kind}-{audio_hash}-{'enc' if encode else 'pcm'}"
+
+
+def _queue_upload_job(task: dict) -> TaskResult:
+    """Queue an upload job and return the TaskResult its waiter should wait on.
+
+    Joins an equivalent active job instead of starting a duplicate. get_active_item()
+    and put() are atomic under the queue lock, so the loop either finds the running
+    job or starts one; a refused put can never leave a waiter on an unsignaled event.
+    The job owns the container: waiters may come and go, and nothing is deleted on
+    their exit.
+    """
+    key = task['path']
+    while True:
+        active = task_queue.get_active_item(key)
+        if active is not None:
+            container = active.get('result_container')
+            if container is not None:
+                logging.debug(f"Joining active job {key}")
+                return container
+            # Defensive: an active job without a waiter container. Attach one; the
+            # worker reads it from the job dict when it starts.
+            container = TaskResult()
+            active['result_container'] = container
+            return container
+        container = TaskResult()
+        task['result_container'] = container
+        if task_queue.put(task):
+            return container
 
 # ============================================================================
 # HASH GENERATION FOR DEDUPLICATION
@@ -420,6 +453,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
         super().__init__()
         self._queued = set()     # Tracks task IDs waiting in queue
         self._processing = set() # Tracks task IDs currently being handled
+        self._active_items = {}  # task ID -> job dict, queued or processing, until mark_done
         self._lock = Lock()
         self._seq = 0
         self._persist_path = persist_path or None
@@ -470,6 +504,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 self._seq += 1
                 super().put((priority, seq, item), block, timeout)
                 self._queued.add(task_id)
+                self._active_items[task_id] = item
                 rec = _persist_record(item) if self._persist_path else None
                 if rec is not None:
                     self._persisted[task_id] = rec
@@ -490,8 +525,20 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self._lock:
             task_id = item["path"]
             self._processing.discard(task_id)
+            if self._active_items.get(task_id) is item:
+                del self._active_items[task_id]
             if self._persisted.pop(task_id, None) is not None:
                 self._save()
+
+    def get_active_item(self, task_id):
+        """The queued or processing job for task_id, or None.
+
+        Blocking endpoints use this to join an equivalent running job. Because it
+        and put() share _lock, a request either finds the active job or starts one;
+        it cannot be refused by dedupe and then wait on a result nobody will signal.
+        """
+        with self._lock:
+            return self._active_items.get(task_id)
 
     def take_saved(self) -> list:
         """Return the jobs saved by a previous run, once, and drop them from the queue file."""
@@ -1432,11 +1479,11 @@ async def asr(
     ASR endpoint that uses audio content hash for deduplication. 
     BLOCKS until processing is complete, then returns the result.
     
-    If identical audio + task + language is already being processed,
-    waits for that task to complete and returns the same result.
+    If an equivalent audio + task + language + encode job is already queued or
+    processing, waits for that job and returns the same result.
     """
     task_id = None
-    
+
     try:
         # Unknown values are tolerated rather than rejected (main returned an error for an unknown task).
         if task not in ("transcribe", "translate"):
@@ -1461,30 +1508,20 @@ async def asr(
                 "message": "Audio file is empty"
             }
         
-        # Generate deterministic hash from audio (and optionally task/language)
-        audio_hash = generate_audio_hash(file_content, task, language)
-        
-        # FIX: Use video file path if available to match TRANSCRIBE tasks
-        if video_file:
-            task_id = path_mapping(video_file)
-            logging.debug(f"Using mapped video file path as task ID for ASR request: {task_id}")
-        else:
-            task_id = f"asr-{audio_hash}"
-            logging.debug(f"Generated audio hash: {audio_hash} for ASR request")
-        
         # Handle forced language
         final_language = language
-        if force_detected_language_to: 
+        if force_detected_language_to:
             final_language = force_detected_language_to.to_iso_639_1()
             logging.info(f"Forcing detected language to {force_detected_language_to}")
-        
-        # Create result container for this task
-        with task_results_lock:
-            if task_id not in task_results:
-                task_results[task_id] = TaskResult()
-            task_result = task_results[task_id]
-        
-        # Queue the ASR task
+
+        # Identity covers only what changes inference. video_file stays on the job
+        # for the timestamp offset and display name, but never as the queue key:
+        # an upload must not be satisfied by an unrelated local file job.
+        audio_hash = generate_audio_hash(file_content, task, final_language)
+        task_id = _upload_task_key("asr", audio_hash, encode)
+        logging.debug(f"Generated audio hash: {audio_hash} for ASR request")
+
+        # Queue the ASR task (or join the equivalent one already queued/processing)
         asr_task_data = {
             'path': task_id, # DeduplicatedQueue uses this for dedup
             'type': 'asr',
@@ -1496,14 +1533,9 @@ async def asr(
             'encode': encode,
             'output': output,
             'word_timestamps': word_timestamps,
-            'result_container': task_result,
         }
-        
-        # Try to queue (returns False if already queued/processing)
-        if task_queue.put(asr_task_data):
-            logging.info(f"ASR task {task_id} queued")
-        else:
-            logging.info(f"ASR task {task_id} already queued/processing - waiting for result")
+        task_result = _queue_upload_job(asr_task_data)
+        logging.info(f"ASR task {task_id} queued or joined")
         
         # EVENT LOOP BLOCK FIX: Use asyncio.to_thread so FastAPI can still respond to /status
         if await asyncio.to_thread(task_result.wait, asr_timeout):
@@ -1534,11 +1566,6 @@ async def asr(
         return {"status": "error", "message": f"Error: {str(e)}"}
     finally:
         await audio_file.close()
-        # Clean up task_results entry after task completes
-        with task_results_lock:
-            if task_id in task_results:
-                del task_results[task_id]
-                logging.debug(f"Cleaned up task_results entry for {task_id}")
 
 _OPENAI_MEDIA_TYPES = {
     "json": "application/json",
@@ -1569,17 +1596,12 @@ async def openai_transcriptions(
         if not file_content:
             return {"error": "Audio file is empty"}
 
-        audio_hash = generate_audio_hash(file_content, "transcribe", language)
-        task_id = f"oai-{audio_hash}"
-
         final_language = language
         if force_detected_language_to:
             final_language = force_detected_language_to.to_iso_639_1()
 
-        with task_results_lock:
-            if task_id not in task_results:
-                task_results[task_id] = TaskResult()
-            task_result = task_results[task_id]
+        audio_hash = generate_audio_hash(file_content, "transcribe", final_language)
+        task_id = _upload_task_key("oai", audio_hash, True)
 
         asr_task_data = {
             'path': task_id,
@@ -1591,13 +1613,9 @@ async def openai_transcriptions(
             'audio_content': file_content,
             'encode': True,
             'word_timestamps': response_format == 'verbose_json',
-            'result_container': task_result,
         }
-
-        if task_queue.put(asr_task_data):
-            logging.info(f"OpenAI transcription task {task_id} queued")
-        else:
-            logging.info(f"OpenAI transcription task {task_id} already queued/processing - waiting")
+        task_result = _queue_upload_job(asr_task_data)
+        logging.info(f"OpenAI transcription task {task_id} queued or joined")
 
         if await asyncio.to_thread(task_result.wait, asr_timeout):
             if task_result.error:
@@ -1614,9 +1632,6 @@ async def openai_transcriptions(
         return {"error": str(e)}
     finally:
         await file.close()
-        with task_results_lock:
-            if task_id and task_id in task_results:
-                del task_results[task_id]
 
 
 @app.post("/v1/audio/translations")
@@ -1639,12 +1654,7 @@ async def openai_translations(
             return {"error": "Audio file is empty"}
 
         audio_hash = generate_audio_hash(file_content, "translate", None)
-        task_id = f"oai-{audio_hash}"
-
-        with task_results_lock:
-            if task_id not in task_results:
-                task_results[task_id] = TaskResult()
-            task_result = task_results[task_id]
+        task_id = _upload_task_key("oai", audio_hash, True)
 
         asr_task_data = {
             'path': task_id,
@@ -1656,13 +1666,9 @@ async def openai_translations(
             'audio_content': file_content,
             'encode': True,
             'word_timestamps': response_format == 'verbose_json',
-            'result_container': task_result,
         }
-
-        if task_queue.put(asr_task_data):
-            logging.info(f"OpenAI translation task {task_id} queued")
-        else:
-            logging.info(f"OpenAI translation task {task_id} already queued/processing - waiting")
+        task_result = _queue_upload_job(asr_task_data)
+        logging.info(f"OpenAI translation task {task_id} queued or joined")
 
         if await asyncio.to_thread(task_result.wait, asr_timeout):
             if task_result.error:
@@ -1679,9 +1685,6 @@ async def openai_translations(
         return {"error": str(e)}
     finally:
         await file.close()
-        with task_results_lock:
-            if task_id and task_id in task_results:
-                del task_results[task_id]
 
 
 # ============================================================================
@@ -1809,7 +1812,7 @@ def asr_task_worker(task_data: dict) -> None:
 
         appendLine(result)
 
-        # Hand the transcription to the waiting request(s); each formats it as it asked.
+        # Hand the transcription to the waiting request, if any; it formats it as it asked.
         if result_container:
             result_container.set_result(result)
 
@@ -3163,9 +3166,6 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
 
         if not result.segments:
             logging.info(f"No speech found in {display_name}; no subtitle written.")
-            with task_results_lock:
-                if file_path in task_results:
-                    task_results[file_path].set_result(result)
             return
 
         appendLine(result)
@@ -3184,17 +3184,8 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
         # Trigger the downstream webhook
         send_completion_webhook(file_path, subtitle_file_path, output_language, transcription_type)
 
-        # Provide the generated subtitle result to any waiting ASR endpoint requests
-        with task_results_lock:
-            if file_path in task_results:
-                task_results[file_path].set_result(result)
-
     except Exception as e:
         logging.error(f"Error processing or transcribing {file_path} in {force_language}: {e}")
-        # FIX: Inform waiting ASR endpoint requests of the error so they don't hang
-        with task_results_lock:
-            if file_path in task_results:
-                task_results[file_path].set_error(str(e))
 
     finally:
         delete_model()

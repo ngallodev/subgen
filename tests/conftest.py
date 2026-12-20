@@ -41,3 +41,21 @@ if isinstance(sys.modules["ffmpeg"], MagicMock):
 
 # Give the version mock a usable string so /status doesn't blow up
 sys.modules["faster_whisper"].__version__ = "1.0.0"
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _clear_active_jobs():
+    """Isolate the global queue's active-job map between tests.
+
+    An active entry outlives the HTTP response until its worker marks the job done,
+    so an identical upload in the next test could otherwise join the previous
+    test's result. mark_done is identity-guarded, so clearing is safe.
+    """
+    yield
+    import subgen
+    q = subgen.task_queue
+    with q._lock:
+        q._active_items.clear()
