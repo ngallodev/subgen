@@ -473,7 +473,6 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_path = persist_path or None
         self._persisted = {}     # path -> record, in queue order
         self._persist_warned = False
-        self._replaying = False  # replay in progress: disk keeps the old snapshot, _save is a no-op
         self._dirty = False
         self._persist_generation = 0
         self._persist_write_lock = Lock()  # one writer at a time, outside _lock
@@ -500,11 +499,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
 
         Returns True when a write is needed. Keeping the JSON and filesystem work
         out of _lock means a producer only waits for the state change, not for a
-        full snapshot write.
+        full snapshot write. This also runs during replay: _persisted still holds
+        every saved record that has not been replayed yet, so each write keeps
+        them on disk and adds the jobs admitted meanwhile.
         """
-        if not self._persist_path or self._replaying:
-            # During replay the previous snapshot stays authoritative on disk: if we
-            # stop again, unreplayed records are still there. finish_restore() writes.
+        if not self._persist_path:
             return False
         self._dirty = True
         self._persist_generation += 1
@@ -539,7 +538,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
                     # Newer state landed while writing: one more write covers it.
 
     def flush(self) -> bool:
-        """Write any pending snapshot now (shutdown path)."""
+        """Write any pending snapshot now (shutdown path). True when the newest snapshot is on disk."""
         return self._flush()
 
     def _write_snapshot(self, records) -> bool:
@@ -721,11 +720,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
         """Return the jobs saved by a previous run, once, for replay.
 
         The records stay on disk and in _persisted until finish_restore(), so a
-        second stop during replay cannot lose the ones not replayed yet.
+        second stop during replay cannot lose the ones not replayed yet. Jobs admitted
+        during replay are written to disk too, so a stop before finish_restore() keeps them.
         """
         with self._lock:
             saved, self._saved = self._saved, []
-            self._replaying = True
             return saved
 
     def finish_restore(self, resolved=None) -> None:
@@ -742,7 +741,6 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 if resolved is not None and task_id not in resolved:
                     continue
                 del self._persisted[task_id]
-            self._replaying = False
             needs_save = self._save()
         if needs_save:
             self._flush()

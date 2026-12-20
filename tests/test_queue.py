@@ -238,13 +238,23 @@ class TestPersistence:
         second = DeduplicatedQueue(persist_path=str(f))
         assert second.take_saved() == original
 
-    def test_no_save_during_replay_and_one_save_after(self, tmp_path):
+    def test_admission_during_replay_is_saved(self, tmp_path):
+        f = tmp_path / "queue.json"
+        f.write_text(json.dumps([{"path": "/tv/a.mkv", "type": "transcribe"}, {"path": "/tv/b.mkv", "type": "transcribe"}]))
+        q = DeduplicatedQueue(persist_path=str(f))
+        q.take_saved()
+        assert q.put(_task("/tv/new.mkv")) is True
+        # simulated stop before finish_restore(): the next start must see the unreplayed
+        # records and the job admitted during replay
+        again = DeduplicatedQueue(persist_path=str(f))
+        assert sorted(r["path"] for r in again.take_saved()) == ["/tv/a.mkv", "/tv/b.mkv", "/tv/new.mkv"]
+
+    def test_finish_restore_after_replay_admission_keeps_only_live_jobs(self, tmp_path):
         f = tmp_path / "queue.json"
         f.write_text(json.dumps([{"path": "/tv/old.mkv", "type": "transcribe"}]))
         q = DeduplicatedQueue(persist_path=str(f))
         q.take_saved()
         q.put(_task("/tv/new.mkv"))
-        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/old.mkv"]
         q.finish_restore()
         assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/new.mkv"]
 
