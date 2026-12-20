@@ -430,6 +430,9 @@ def generate_audio_hash(audio_content: bytes, task: str = None, language: str = 
 # ============================================================================
 
 _PERSIST_TYPES = ("transcribe", "detect_language")
+# Never written to disk: restore re-reads them from the current settings, so a saved
+# job cannot replay a stale credential after a configuration change.
+_SECRET_JOB_FIELDS = frozenset({'plex_token', 'jellyfin_token'})
 
 
 def _persist_record(item: dict):
@@ -440,6 +443,8 @@ def _persist_record(item: dict):
     for k, v in item.items():
         if k == "audio_tracks":
             continue  # re-probed when the job is queued again
+        if k in _SECRET_JOB_FIELDS:
+            continue  # re-resolved from the current settings on restore
         if k == "force_language":
             v = v.to_iso_639_1() if isinstance(v, LanguageCode) and v else None
         if v is None or isinstance(v, (str, int, float, bool)):
@@ -462,6 +467,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_path = persist_path or None
         self._persisted = {}     # path -> record, in queue order
         self._persist_warned = False
+        self._replaying = False  # replay in progress: disk keeps the old snapshot, _save is a no-op
         # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
         # that arrives first (watcher, HTTP request) rewrites the file with them still in it.
         self._saved = self._read_saved()
@@ -480,31 +486,39 @@ class DeduplicatedQueue(queue.PriorityQueue):
 
     def _save(self):
         """Write the persisted jobs. Caller holds self._lock."""
-        if not self._persist_path:
+        if not self._persist_path or self._replaying:
+            # During replay the previous snapshot stays authoritative on disk: if we
+            # stop again, unreplayed records are still there. finish_restore() writes.
             return
         try:
             os.makedirs(os.path.dirname(os.path.abspath(self._persist_path)), exist_ok=True)
             tmp = self._persist_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(list(self._persisted.values()), f)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self._persist_path)
         except Exception as e:
             if not self._persist_warned:
                 logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
                 self._persist_warned = True
 
+    @staticmethod
+    def _priority(item):
+        if _mermeow_mode() == "playback" and item.get("playback"):
+            return 0
+        # Priority: 0 (Detect), 1 (ASR), 2 (Transcribe)
+        task_type = item.get("type", "transcribe")
+        return 0 if task_type == "detect_language" else (1 if task_type == "asr" else 2)
+
     def put(self, item, block=True, timeout=None):
         with self._lock:
             task_id = item["path"]
             if task_id not in self._queued and task_id not in self._processing:
-                # Priority: 0 (Detect), 1 (ASR), 2 (Transcribe)
-                task_type = item.get("type", "transcribe")
-                priority = 0 if task_type == "detect_language" else (1 if task_type == "asr" else 2)
-                
                 if _mermeow_mode() == "overflow":
                     item.setdefault("queued_at", time.time())
-                if _mermeow_mode() == "playback" and item.get("playback"):
-                    priority = 0
+                priority = self._priority(item)
+
                 # PriorityQueue needs a strictly unique tie-breaker so dicts are never
                 # compared when consecutive puts share the same clock tick.
                 seq = self._seq
@@ -537,6 +551,31 @@ class DeduplicatedQueue(queue.PriorityQueue):
             if self._persisted.pop(task_id, None) is not None:
                 self._save()
 
+    def handoff(self, old_item, next_item):
+        """Replace a finished job with its follow-up in one persisted transition.
+
+        Used for detect_language -> transcribe so a stop between the two cannot
+        drop the job. The caller calls task_done() for old_item afterwards, so the queue never looks idle between the two jobs.
+        """
+        if _mermeow_mode() == "overflow":
+            next_item.setdefault("queued_at", time.time())
+        with self._lock:
+            task_id = old_item["path"]
+            self._processing.discard(task_id)
+            if self._active_items.get(task_id) is old_item:
+                del self._active_items[task_id]
+            self._persisted.pop(task_id, None)
+
+            seq = self._seq
+            self._seq += 1
+            super().put((self._priority(next_item), seq, next_item))
+            self._queued.add(task_id)
+            self._active_items[task_id] = next_item
+            rec = _persist_record(next_item) if self._persist_path else None
+            if rec is not None:
+                self._persisted[task_id] = rec
+            self._save()
+
     def get_active_item(self, task_id):
         """The queued or processing job for task_id, or None.
 
@@ -548,15 +587,24 @@ class DeduplicatedQueue(queue.PriorityQueue):
             return self._active_items.get(task_id)
 
     def take_saved(self) -> list:
-        """Return the jobs saved by a previous run, once, and drop them from the queue file."""
+        """Return the jobs saved by a previous run, once, for replay.
+
+        The records stay on disk and in _persisted until finish_restore(), so a
+        second stop during replay cannot lose the ones not replayed yet.
+        """
         with self._lock:
             saved, self._saved = self._saved, []
-            for rec in saved:
-                task_id = rec["path"]
+            self._replaying = True
+            return saved
+
+    def finish_restore(self) -> None:
+        """End a replay: drop records that are no longer queued or processing, then save once."""
+        with self._lock:
+            for task_id in list(self._persisted):
                 if task_id not in self._queued and task_id not in self._processing:
-                    self._persisted.pop(task_id, None)
-            self._save()  # rewrite with only what this run has queued so far
-        return saved
+                    del self._persisted[task_id]
+            self._replaying = False
+            self._save()
 
     def is_idle(self):
         # unfinished_tasks only drops at task_done(), so it also covers a job that get() has
@@ -643,15 +691,12 @@ def transcription_worker():
             logging.error(f"Error processing task: {e}", exc_info=True)
         finally:
             if task:
-                task_queue.mark_done(task)
-
-                # Now that the detect task is removed from processing, it's safe to queue the transcription
                 if next_task:
-                    if task_queue.put(next_task):
-                        logging.debug(f"Queued transcription for detected language: {next_task['path']}")
-                    else:
-                        logging.debug(f"Transcription already queued/processing for: {next_task['path']}")
-
+                    # One persisted transition: a stop here cannot drop the follow-up.
+                    task_queue.handoff(task, next_task)
+                    logging.debug(f"Queued transcription for detected language: {next_task['path']}")
+                else:
+                    task_queue.mark_done(task)
                 task_queue.task_done()
                 delete_model()
 
@@ -3893,19 +3938,32 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
 
 def restore_queue() -> int:
     """Queue again the file jobs saved before the last shutdown. Normal skip rules apply, so a file
-    that got subtitles meanwhile (or no longer exists) is left alone. Returns how many were queued."""
+    that got subtitles meanwhile (or no longer exists) is left alone. Returns how many were queued.
+
+    Replay is idempotent and non-destructive: the saved records stay on disk until every
+    one of them has been re-admitted or dropped, so a stop during replay just replays
+    them again next time.
+    """
     saved = task_queue.take_saved()
     queued = 0
-    for rec in saved:
-        path = rec.pop("path")
-        rec.pop("type", None)
-        ttype = rec.pop("transcribe_or_translate", None) or transcribe_or_translate
-        lang = LanguageCode.from_string(rec.pop("force_language", None) or "")
-        try:
-            if os.path.isfile(path) and gen_subtitles_queue(path, ttype, lang, **rec):
-                queued += 1
-        except Exception as e:
-            logging.warning(f"Couldn't restore queued job {path}: {e}")
+    try:
+        for rec in saved:
+            path = rec.pop("path")
+            rec.pop("type", None)
+            ttype = rec.pop("transcribe_or_translate", None) or transcribe_or_translate
+            lang = LanguageCode.from_string(rec.pop("force_language", None) or "")
+            # Credentials are not persisted; use whatever is configured now.
+            if 'plex_item_id' in rec:
+                rec['plex_token'] = plextoken
+            if 'jellyfin_item_id' in rec:
+                rec['jellyfin_token'] = jellyfintoken
+            try:
+                if os.path.isfile(path) and gen_subtitles_queue(path, ttype, lang, **rec):
+                    queued += 1
+            except Exception as e:
+                logging.warning(f"Couldn't restore queued job {path}: {e}")
+    finally:
+        task_queue.finish_restore()
     if saved:
         logging.info(f"Restored {queued} of {len(saved)} queued file(s) from the last run")
     return queued
