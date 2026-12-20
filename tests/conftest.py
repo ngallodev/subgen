@@ -57,6 +57,7 @@ def _drain_active_jobs():
     """
     yield
     import subgen
+    subgen._ensure_workers()  # a lifespan test may have stopped the pool
     q = subgen.task_queue
     deadline = time.monotonic() + 10
     while not q.is_idle() and time.monotonic() < deadline:
