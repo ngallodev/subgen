@@ -511,7 +511,7 @@ curl -X POST http://<your-ip>:9000/v1/audio/transcriptions \
 ## 🪲 Known Issues
 * It uses trained AI models; there *will* occasionally be mistranslations or hallucinations, mostly over music and background noise (e.g. "Thank you.", "For more information", "Transcribed by ..."). With whisper.cpp, subgen drops cues that fall on silence and writes no subtitle for a file with no speech. Over music it can still invent text; `HALLUCINATION_FILTER` (on by default) removes looped phrases and known invented credits, but not every invented line.
 * Queued file jobs are saved to `QUEUE_FILE` (under `MODEL_PATH` by default) and restored on the next start, including a job that was in progress when the container stopped. Uploads from Bazarr are not saved; Bazarr retries those itself. Watcher candidates that had not been admitted yet are picked up again by the watcher or the startup scan.
-* If a Bazarr request and a webhook arrive for the same file at once, subgen transcribes it once and returns the result to Bazarr, which saves the subtitle; subgen doesn't write a second copy.
+* If a Bazarr request and a webhook arrive for the same file at about the same time, subgen transcribes it twice. Upload jobs are keyed by their audio and options and file jobs by path, so the two never share a job. The Bazarr request gets its own response, and the webhook's job writes the sidecar file.
 
 ## ❤️ Credits
 * [whisper.cpp](https://github.com/ggml-org/whisper.cpp), the transcription engine
