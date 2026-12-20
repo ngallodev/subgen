@@ -357,7 +357,7 @@ touch "/tv/Some Show/Season 1/.subgen_skip"  # skips just that season
 | 5 | Embedded subtitle language | subtitle streams inside the container | `SKIP_IF_INTERNAL_SUBTITLES_LANGUAGE`, `SKIP_SUBTITLE_LANGUAGES` |
 | 6 | Named external subtitle | sidecars matching `SUBTITLE_LANGUAGE_NAME` | `SKIP_IF_EXTERNAL_SUBTITLES_EXIST` |
 
-`SKIP_ONLY_SUBGEN_SUBTITLES` narrows checks 4 and 6 to sidecar names containing `subgen` and turns off embedded coverage. `IGNORE_FORCED_SUBTITLES` excludes forced tracks and sidecars from all coverage checks. Sidecar matching requires the video's stem exactly or followed by a dot, so `episode2.eng.srt` never covers `episode.mkv`.
+`SKIP_ONLY_SUBGEN_SUBTITLES` narrows checks 4 and 6 to sidecar names containing `subgen` and turns off embedded coverage. `IGNORE_FORCED_SUBTITLES` excludes forced tracks and sidecars from all coverage checks. Sidecar matching requires the video's stem exactly or followed by a non-alphanumeric separator such as `.`, `_`, `-` or a space, so `episode2.eng.srt` never covers `episode.mkv`.
 
 **Restart, replay and markers:** saved file jobs are re-admitted on startup through the same rules, so a file that already has a matching subtitle is not transcribed again, and a job that waited in the queue re-checks its exact planned output just before transcribing. `.subgen_skip` is a discovery-time filter for directory scans and the watcher; an explicit webhook, a single-file `/batch` request, or a restored job is honored.
 
