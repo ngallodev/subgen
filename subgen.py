@@ -5086,7 +5086,7 @@ def _retry_unwatched_root(path, stop):
 
 def _watch_folders(paths, retrying=False):
     """Start the needed process-wide observers and add new folder roots. Returns the roots that
-    could not be watched; each is retried in the background, so the callers need not."""
+    could not be watched; those in TRANSCRIBE_FOLDERS are retried in the background."""
     global _settle_worker, _admit_jobs, _admit_threads, _inotify_folders
     # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
     # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
@@ -5146,7 +5146,14 @@ def _watch_folders(paths, retrying=False):
                     continue
             backend = "events" if use_events else "polling"
             logging.info(f"Watching for new files in {path} ({backend}, {reason})")
+    # Only configured roots are retried: a /batch request for a path that doesn't exist must not
+    # leave a thread behind that watches the path if it ever appears.
+    configured = {os.path.abspath(p) for p in transcribe_folders.split("|") if p} if transcribe_folders else set()
     for path, why in failed:
+        if path not in configured:
+            if not retrying:
+                logging.warning(f"Cannot watch {path}: {why}")
+            continue
         with _watcher_lock:
             start = not retrying and not _watcher_stopped and path not in _retrying_roots
             if start:

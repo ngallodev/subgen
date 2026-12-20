@@ -1303,6 +1303,7 @@ def test_unreadable_root_is_watched_and_scanned_once_it_can_be_read_again(watche
     monkeypatch.setattr(subgen, "_REPOLL_MAX_SECONDS", TEST_POLL_SECONDS * 4)
     caplog.set_level(logging.DEBUG)
     share = tmp_path / "share"
+    monkeypatch.setattr(subgen, "transcribe_folders", str(share))
     (share / "Season 01").mkdir(parents=True)
     (share / "Season 01" / "e01.mkv").write_bytes(b"media")
     share.chmod(0)
@@ -1332,6 +1333,7 @@ def test_missing_root_is_watched_once_it_appears(watcher, monkeypatch, tmp_path)
     admitted = []
     monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
     share = tmp_path / "mnt" / "tv"  # not mounted yet
+    monkeypatch.setattr(subgen, "transcribe_folders", str(share))
     assert subgen._watch_folders((str(share),)) == [str(share)]
     time.sleep(TEST_POLL_SECONDS * 6)
     assert not subgen._watched_roots
@@ -1344,12 +1346,12 @@ def test_missing_root_is_watched_once_it_appears(watcher, monkeypatch, tmp_path)
 
 def test_unwatchable_root_gets_one_retry_thread(watcher, monkeypatch, tmp_path):
     monkeypatch.setattr(subgen, "_REPOLL_MAX_SECONDS", TEST_POLL_SECONDS * 4)
-    share = tmp_path / "missing"
+    share, other = tmp_path / "missing", tmp_path / "other"
+    monkeypatch.setattr(subgen, "transcribe_folders", f"{share}|{other}")
     for _ in range(3):  # a /batch request naming the same root again
         assert subgen._watch_folders((str(share),)) == [str(share)]
     time.sleep(TEST_POLL_SECONDS * 6)
     assert len(_retry_threads()) == 1 and list(subgen._retrying_roots) == [str(share)]
-    other = tmp_path / "other"
     subgen._watch_folders((str(other),))
     assert len(_retry_threads()) == 2
 
@@ -1357,6 +1359,7 @@ def test_unwatchable_root_gets_one_retry_thread(watcher, monkeypatch, tmp_path):
 def test_root_retry_stops_when_watching_stops(watcher, monkeypatch, tmp_path):
     monkeypatch.setattr(subgen, "_REPOLL_MAX_SECONDS", TEST_POLL_SECONDS * 4)
     share = tmp_path / "missing"
+    monkeypatch.setattr(subgen, "transcribe_folders", str(share))
     subgen._watch_folders((str(share),))
     _wait_for(lambda: len(_retry_threads()) == 1)
     subgen.stop_watching()
@@ -1454,3 +1457,14 @@ def test_folder_scanner_follows_another_link_when_the_scanned_one_is_removed(wat
     time.sleep(TEST_POLL_SECONDS * 10)
     (target / "e02.mkv").write_bytes(b"media")
     _wait_for(lambda: os.path.join(other, "e02.mkv") in admitted, timeout=TEST_SETTLE_SECONDS + 5)
+
+
+def test_missing_batch_folder_is_not_retried(watcher, monkeypatch, tmp_path, caplog):
+    # Like a /batch request for a path that doesn't exist: not in TRANSCRIBE_FOLDERS.
+    monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path / "configured"))
+    missing = tmp_path / "typo"
+    assert subgen._watch_folders((str(missing),)) == [str(missing)]
+    assert f"Cannot watch {missing}: is not a folder" in caplog.text
+    assert "Trying again in the background" not in caplog.text
+    assert not subgen._retrying_roots
+    assert not any(t.name == "watcher-retry" for t in threading.enumerate())
