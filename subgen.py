@@ -823,23 +823,24 @@ def transcription_worker():
                     logging.info(f"Skipping {display_name}: the planned subtitle appeared while the job waited in the queue.")
                 else:
                     gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'))
-                    
-                    # --- METADATA REFRESH LOGIC ---
-                    if 'plex_item_id' in task:
-                        try:
-                            logging.info(f"Refreshing Plex Metadata for item {task['plex_item_id']}")
-                            refresh_plex_metadata(task['plex_item_id'], task['plex_server'], task['plex_token'])
-                        except Exception as e:
-                            logging.error(f"Failed to refresh Plex metadata: {e}")
-                    
-                    if 'jellyfin_item_id' in task:
-                        try:
-                            logging.info(f"Refreshing Jellyfin Metadata for item {task['jellyfin_item_id']}")
-                            refresh_jellyfin_metadata(task['jellyfin_item_id'], task['jellyfin_server'], task['jellyfin_token'])
-                        except Exception as e:
-                            logging.error(f"Failed to refresh Jellyfin metadata: {e}")
-                    # ------------------------------
-            
+
+                # --- METADATA REFRESH LOGIC ---
+                # Runs for a skipped job too: the subtitle on disk is still new to the media server.
+                if 'plex_item_id' in task:
+                    try:
+                        logging.info(f"Refreshing Plex Metadata for item {task['plex_item_id']}")
+                        refresh_plex_metadata(task['plex_item_id'], task['plex_server'], task['plex_token'])
+                    except Exception as e:
+                        logging.error(f"Failed to refresh Plex metadata: {e}")
+
+                if 'jellyfin_item_id' in task:
+                    try:
+                        logging.info(f"Refreshing Jellyfin Metadata for item {task['jellyfin_item_id']}")
+                        refresh_jellyfin_metadata(task['jellyfin_item_id'], task['jellyfin_server'], task['jellyfin_token'])
+                    except Exception as e:
+                        logging.error(f"Failed to refresh Jellyfin metadata: {e}")
+                # ------------------------------
+
             # Status for FINISH log
             elapsed = time.time() - start_time
             m, s = divmod(int(elapsed), 60)

@@ -521,3 +521,31 @@ def test_stop_workers_flushes_and_keeps_an_inflight_job(tmp_path, monkeypatch):
     # The stop event wakes idle workers within the poll interval and ends the pool.
     assert subgen._stop_workers(drain_seconds=1) is True
     assert all(not t.is_alive() for t in subgen._worker_threads)
+
+
+class TestWorkerRefresh:
+    def test_skipped_job_still_refreshes_plex(self, tmp_path, monkeypatch):
+        video = tmp_path / "show.mkv"
+        video.touch()
+        open(subgen.name_subtitle(str(video), subgen.LanguageCode.ENGLISH), "w").close()
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "task_queue", DeduplicatedQueue())
+        monkeypatch.setattr(subgen, "_worker_stop", threading.Event())
+        generated = []
+        refreshed = []
+        monkeypatch.setattr(subgen, "gen_subtitles", lambda *a, **kw: generated.append(a))
+        monkeypatch.setattr(subgen, "refresh_plex_metadata", lambda *a: refreshed.append(a))
+        subgen.task_queue.put({"path": str(video), "type": "transcribe", "transcribe_or_translate": "transcribe",
+                               "force_language": subgen.LanguageCode.ENGLISH,
+                               "plex_item_id": "7", "plex_server": "srv", "plex_token": "tok"})
+        worker = threading.Thread(target=subgen.transcription_worker)
+        worker.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not refreshed and time.monotonic() < deadline:
+                time.sleep(0.02)
+        finally:
+            subgen._worker_stop.set()
+            worker.join(5)
+        assert generated == []
+        assert refreshed == [("7", "srv", "tok")]
