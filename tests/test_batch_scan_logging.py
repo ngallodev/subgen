@@ -27,6 +27,7 @@ def test_missing_folder_warns_and_reports(tmp_path, caplog):
         summary = transcribe_existing(missing)
     assert summary["errors"] == 1
     assert summary["folders"][0]["exists"] is False
+    assert "error" in summary["message"].lower()
     assert "does not exist inside the container" in caplog.text
 
 

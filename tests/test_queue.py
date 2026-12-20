@@ -254,14 +254,57 @@ class TestPersistence:
         detect = {"path": "/tv/a.mkv", "type": "detect_language"}
         q.put(detect)
         popped = q.get()
-        q.task_done()
         follow_up = {"path": "/tv/a.mkv", "type": "transcribe",
                      "transcribe_or_translate": "transcribe", "force_language": None}
         q.handoff(popped, follow_up)
+        # The follow-up is counted before the old stage is marked done: the queue never
+        # looks idle between detect and transcribe.
+        assert q.unfinished_tasks == 2
+        q.task_done()
         assert q.get_active_item("/tv/a.mkv") is follow_up
         assert json.loads(f.read_text()) == [{"path": "/tv/a.mkv", "type": "transcribe",
                                              "transcribe_or_translate": "transcribe", "force_language": None}]
         assert q.unfinished_tasks == 1
+
+    def test_handoff_rejects_a_path_mismatch(self, tmp_path):
+        q = DeduplicatedQueue()
+        old = {"path": "/tv/a.mkv", "type": "detect_language"}
+        q.put(old)
+        popped = q.get()
+        with pytest.raises(ValueError):
+            q.handoff(popped, {"path": "/tv/b.mkv", "type": "transcribe"})
+        q.task_done()
+
+    def test_finish_restore_keeps_unresolved_records(self, tmp_path):
+        f = tmp_path / "queue.json"
+        original = [{"path": "/tv/a.mkv", "type": "transcribe"}, {"path": "/tv/b.mkv", "type": "transcribe"}]
+        f.write_text(json.dumps(original))
+        q = DeduplicatedQueue(persist_path=str(f))
+        saved = q.take_saved()
+        q.finish_restore({saved[0]["path"]})  # only the first record was resolved
+        assert json.loads(f.read_text()) == [original[1]]
+
+    def test_interrupted_restore_keeps_unreplayed_records(self, tmp_path, monkeypatch):
+        for name in ("a.mkv", "b.mkv", "c.mkv"):
+            (tmp_path / name).write_bytes(b"")
+        f = tmp_path / "queue.json"
+        records = [{"path": str(tmp_path / n), "type": "transcribe"} for n in ("a.mkv", "b.mkv", "c.mkv")]
+        f.write_text(json.dumps(records))
+        monkeypatch.setattr(subgen, "task_queue", DeduplicatedQueue(persist_path=str(f)))
+        calls = []
+
+        def admit(path, ttype, lang, **kwargs):
+            calls.append(path)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return subgen.task_queue.put({"path": path, "type": "transcribe", "force_language": lang})
+
+        monkeypatch.setattr(subgen, "gen_subtitles_queue", admit)
+        with pytest.raises(KeyboardInterrupt):
+            subgen.restore_queue()
+        # The first job is queued, the second was interrupted, the third never ran:
+        # every one of them is still on disk for the next start.
+        assert [r["path"] for r in json.loads(f.read_text())] == [r["path"] for r in records]
 
     def test_credentials_not_persisted(self, tmp_path):
         f = tmp_path / "queue.json"
@@ -291,7 +334,7 @@ class TestPersistence:
         ]))
         calls = []
         monkeypatch.setattr(subgen, "task_queue", DeduplicatedQueue(persist_path=str(f)))
-        monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda p, t, l, **kw: calls.append((p, t, l, kw)) or True)
+        monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda p, t, lang, **kw: calls.append((p, t, lang, kw)) or True)
         assert subgen.restore_queue() == 1
         assert calls == [(str(video), "translate", subgen.LanguageCode.from_string("de"),
                           {"plex_item_id": "7", "plex_token": subgen.plextoken})]

@@ -267,7 +267,6 @@ subtitle_language_naming_type = os.getenv('SUBTITLE_LANGUAGE_NAMING_TYPE', 'ISO_
 only_match_subgen_subtitles = get_env_with_fallback('SKIP_ONLY_SUBGEN_SUBTITLES', 'ONLY_SKIP_IF_SUBGEN_SUBTITLE', False, convert_to_bool)
 skip_unknown_language = convert_to_bool(os.getenv('SKIP_UNKNOWN_LANGUAGE', False))
 skip_if_no_audio_language_but_subtitles_exist = get_env_with_fallback('SKIP_IF_NO_LANGUAGE_BUT_SUBTITLES_EXIST', 'SKIP_IF_LANGUAGE_IS_NOT_SET_BUT_SUBTITLES_EXIST', False, convert_to_bool)
-ignore_forced_subtitles = convert_to_bool(os.getenv('IGNORE_FORCED_SUBTITLES', True))
 should_whisper_detect_audio_language = convert_to_bool(os.getenv('SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE', False))
 show_in_subname_subgen = convert_to_bool(os.getenv('SHOW_IN_SUBNAME_SUBGEN', True))
 show_in_subname_model = convert_to_bool(os.getenv('SHOW_IN_SUBNAME_MODEL', True))
@@ -357,43 +356,28 @@ class TaskResult:
         """Block until result is ready. Returns True if completed, False if timeout."""
         return self.done.wait(timeout)
 
-def _upload_task_key(kind: str, audio_hash: str, encode: bool) -> str:
+def _upload_task_key(kind: str, audio_hash: str, encode: bool, source: str = None) -> str:
     """Queue identity for an uploaded-audio job.
 
-    Namespaced with a prefix so it can never collide with a local file path, and
-    includes everything that changes inference: task and language are inside
-    audio_hash, and encode selects decoded bytes versus raw PCM. The response
-    format and word timestamps are formatting-only; asr_task_worker ignores them.
+    Namespaced with a prefix so it is distinct from local file path keys. audio_hash
+    covers the bytes, task and effective language; encode selects decoded bytes versus
+    raw PCM; source is the video_file whose audio start offset is applied to the result,
+    so requests that would apply different offsets never share a job. Response format
+    and word timestamps stay out: they are waiter-local formatting.
     """
-    return f"{kind}-{audio_hash}-{'enc' if encode else 'pcm'}"
+    source_part = "nosrc" if not source else "src" + hashlib.sha256(source.encode("utf-8")).hexdigest()[:8]
+    return f"{kind}-{audio_hash}-{'enc' if encode else 'pcm'}-{source_part}"
 
 
 def _queue_upload_job(task: dict) -> TaskResult:
     """Queue an upload job and return the TaskResult its waiter should wait on.
 
-    Joins an equivalent active job instead of starting a duplicate. get_active_item()
-    and put() are atomic under the queue lock, so the loop either finds the running
-    job or starts one; a refused put can never leave a waiter on an unsignaled event.
-    The job owns the container: waiters may come and go, and nothing is deleted on
-    their exit.
+    The queue's put_upload() runs join-or-start under one lock, so a request either
+    joins an equivalent active job or starts one; it can never be refused by dedupe
+    and then wait on an unsignaled event. The job owns the container: waiters may
+    come and go, and nothing is deleted on their exit.
     """
-    key = task['path']
-    while True:
-        active = task_queue.get_active_item(key)
-        if active is not None:
-            container = active.get('result_container')
-            if container is not None:
-                logging.debug(f"Joining active job {key}")
-                return container
-            # Defensive: an active job without a waiter container. Attach one; the
-            # worker reads it from the job dict when it starts.
-            container = TaskResult()
-            active['result_container'] = container
-            return container
-        container = TaskResult()
-        task['result_container'] = container
-        if task_queue.put(task):
-            return container
+    return task_queue.put_upload(task)
 
 # ============================================================================
 # HASH GENERATION FOR DEDUPLICATION
@@ -404,7 +388,9 @@ def generate_audio_hash(audio_content: bytes, task: str = None, language: str = 
     Generate a deterministic hash from audio content and optional parameters. 
     
     Same audio + same task + same language = always same hash. 
-    This ensures duplicate requests are caught by the queue. 
+    This ensures duplicate requests are caught by the queue. Each part is
+    length-prefixed, so different splits of the same bytes cannot collide
+    (e.g. audio ending in "en" plus no language vs. audio plus language "en").
     
     Args:
         audio_content: Raw audio bytes from uploaded file
@@ -414,16 +400,11 @@ def generate_audio_hash(audio_content: bytes, task: str = None, language: str = 
     Returns: 
         SHA256 hash (first 16 chars for brevity in logs)
     """
-    hash_input = audio_content
-    
-    # Include task and language for fine-grained deduplication
-    if task:
-        hash_input += task.encode('utf-8')
-    if language:
-        hash_input += language.encode('utf-8')
-    
-    full_hash = hashlib.sha256(hash_input).hexdigest()
-    return full_hash[:16] # Use first 16 chars for shorter IDs in logs
+    digest = hashlib.sha256()
+    for part in (audio_content, (task or "").encode('utf-8'), (language or "").encode('utf-8')):
+        digest.update(len(part).to_bytes(8, "big"))
+        digest.update(part)
+    return digest.hexdigest()[:16] # Use first 16 chars for shorter IDs in logs
 
 # ============================================================================
 # REFACTORED DEDUPLICATED QUEUE WITH BETTER TRACKING
@@ -495,8 +476,6 @@ class DeduplicatedQueue(queue.PriorityQueue):
             tmp = self._persist_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(list(self._persisted.values()), f)
-                f.flush()
-                os.fsync(f.fileno())
             os.replace(tmp, self._persist_path)
         except Exception as e:
             if not self._persist_warned:
@@ -511,27 +490,62 @@ class DeduplicatedQueue(queue.PriorityQueue):
         task_type = item.get("type", "transcribe")
         return 0 if task_type == "detect_language" else (1 if task_type == "asr" else 2)
 
+    def _insert_locked(self, item, block=True, timeout=None):
+        """Insert an accepted item and persist it. Caller holds _lock and owns task_id."""
+        task_id = item["path"]
+
+        # PriorityQueue needs a strictly unique tie-breaker so dicts are never
+        # compared when consecutive puts share the same clock tick.
+        seq = self._seq
+        self._seq += 1
+        super().put((self._priority(item), seq, item), block, timeout)
+        self._queued.add(task_id)
+        self._active_items[task_id] = item
+        rec = _persist_record(item) if self._persist_path else None
+        if rec is not None:
+            self._persisted[task_id] = rec
+            self._save()
+
+    def _retire_locked(self, item) -> bool:
+        """Drop a finished item's bookkeeping. Returns True if a saved record was removed."""
+        task_id = item["path"]
+        self._processing.discard(task_id)
+        if self._active_items.get(task_id) is item:
+            del self._active_items[task_id]
+        return self._persisted.pop(task_id, None) is not None
+
     def put(self, item, block=True, timeout=None):
         with self._lock:
             task_id = item["path"]
-            if task_id not in self._queued and task_id not in self._processing:
-                if _mermeow_mode() == "overflow":
-                    item.setdefault("queued_at", time.time())
-                priority = self._priority(item)
+            if task_id in self._queued or task_id in self._processing:
+                return False
+            if _mermeow_mode() == "overflow":
+                item.setdefault("queued_at", time.time())
+            self._insert_locked(item, block, timeout)
+            return True
 
-                # PriorityQueue needs a strictly unique tie-breaker so dicts are never
-                # compared when consecutive puts share the same clock tick.
-                seq = self._seq
-                self._seq += 1
-                super().put((priority, seq, item), block, timeout)
-                self._queued.add(task_id)
-                self._active_items[task_id] = item
-                rec = _persist_record(item) if self._persist_path else None
-                if rec is not None:
-                    self._persisted[task_id] = rec
-                    self._save()
-                return True
-            return False
+    def put_upload(self, item) -> TaskResult:
+        """Insert an upload job, or return the result container of the equivalent active one.
+
+        Runs under one _lock hold, so join-or-start is atomic: a request can never be
+        refused by dedupe and then wait on an event nobody will signal. The job owns
+        the container for its whole lifetime; waiters never remove it.
+        """
+        with self._lock:
+            task_id = item["path"]
+            active = self._active_items.get(task_id)
+            if active is not None:
+                container = active.get("result_container")
+                if container is None:
+                    raise RuntimeError(f"active upload job {task_id} has no result container")
+                logging.debug(f"Joining active job {task_id}")
+                return container
+            if task_id in self._queued or task_id in self._processing:
+                raise RuntimeError(f"upload job {task_id} is active without a tracked item")
+            container = TaskResult()
+            item["result_container"] = container
+            self._insert_locked(item)
+            return container
 
     def get(self, block=True, timeout=None):
         # PriorityQueue returns the tuple, we want just the item
@@ -544,45 +558,35 @@ class DeduplicatedQueue(queue.PriorityQueue):
 
     def mark_done(self, item):
         with self._lock:
-            task_id = item["path"]
-            self._processing.discard(task_id)
-            if self._active_items.get(task_id) is item:
-                del self._active_items[task_id]
-            if self._persisted.pop(task_id, None) is not None:
+            if self._retire_locked(item):
                 self._save()
 
-    def handoff(self, old_item, next_item):
+    def handoff(self, old_item, next_item) -> bool:
         """Replace a finished job with its follow-up in one persisted transition.
 
-        Used for detect_language -> transcribe so a stop between the two cannot
-        drop the job. The caller calls task_done() for old_item afterwards, so the queue never looks idle between the two jobs.
+        Used for detect_language -> transcribe so a stop between the two cannot drop
+        the job. The follow-up is inserted before the caller's task_done(), so
+        unfinished_tasks never reaches zero between the two stages.
         """
-        if _mermeow_mode() == "overflow":
-            next_item.setdefault("queued_at", time.time())
+        task_id = old_item["path"]
+        if next_item["path"] != task_id:
+            raise ValueError(f"handoff path mismatch: {task_id!r} -> {next_item['path']!r}")
         with self._lock:
-            task_id = old_item["path"]
-            self._processing.discard(task_id)
-            if self._active_items.get(task_id) is old_item:
-                del self._active_items[task_id]
-            self._persisted.pop(task_id, None)
-
-            seq = self._seq
-            self._seq += 1
-            super().put((self._priority(next_item), seq, next_item))
-            self._queued.add(task_id)
-            self._active_items[task_id] = next_item
-            rec = _persist_record(next_item) if self._persist_path else None
-            if rec is not None:
-                self._persisted[task_id] = rec
-            self._save()
+            removed = self._retire_locked(old_item)
+            if task_id in self._queued or task_id in self._processing:
+                # A concurrent producer already owns the key; keep its job.
+                if removed:
+                    self._save()
+                return False
+            if _mermeow_mode() == "overflow":
+                next_item.setdefault("queued_at", time.time())
+            self._insert_locked(next_item)
+            if removed and task_id not in self._persisted:
+                self._save()  # the follow-up isn't persistable; the removal still is
+            return True
 
     def get_active_item(self, task_id):
-        """The queued or processing job for task_id, or None.
-
-        Blocking endpoints use this to join an equivalent running job. Because it
-        and put() share _lock, a request either finds the active job or starts one;
-        it cannot be refused by dedupe and then wait on a result nobody will signal.
-        """
+        """The queued or processing job for task_id, or None (read-only introspection)."""
         with self._lock:
             return self._active_items.get(task_id)
 
@@ -597,12 +601,20 @@ class DeduplicatedQueue(queue.PriorityQueue):
             self._replaying = True
             return saved
 
-    def finish_restore(self) -> None:
-        """End a replay: drop records that are no longer queued or processing, then save once."""
+    def finish_restore(self, resolved=None) -> None:
+        """End a replay: drop resolved records, then save once.
+
+        A record is dropped when it is no longer queued or processing. When `resolved`
+        is given, only records in it are dropped: if replay is interrupted, the records
+        it never reached stay on disk for the next start instead of disappearing.
+        """
         with self._lock:
             for task_id in list(self._persisted):
-                if task_id not in self._queued and task_id not in self._processing:
-                    del self._persisted[task_id]
+                if task_id in self._queued or task_id in self._processing:
+                    continue
+                if resolved is not None and task_id not in resolved:
+                    continue
+                del self._persisted[task_id]
             self._replaying = False
             self._save()
 
@@ -691,14 +703,20 @@ def transcription_worker():
             logging.error(f"Error processing task: {e}", exc_info=True)
         finally:
             if task:
-                if next_task:
-                    # One persisted transition: a stop here cannot drop the follow-up.
-                    task_queue.handoff(task, next_task)
-                    logging.debug(f"Queued transcription for detected language: {next_task['path']}")
-                else:
-                    task_queue.mark_done(task)
-                task_queue.task_done()
-                delete_model()
+                try:
+                    if next_task:
+                        # Insert the follow-up before task_done(): unfinished_tasks never
+                        # reaches zero between the detect and transcribe stages, so a
+                        # cleanup callback cannot unload the model in the gap.
+                        if task_queue.handoff(task, next_task):
+                            logging.debug(f"Queued transcription for detected language: {next_task['path']}")
+                        else:
+                            logging.debug(f"Transcription already owned for: {next_task['path']}")
+                    else:
+                        task_queue.mark_done(task)
+                finally:
+                    task_queue.task_done()
+                    delete_model()
 
 # Create worker threads
 for _ in range(concurrent_transcriptions):
@@ -1530,11 +1548,9 @@ async def asr(
     ASR endpoint that uses audio content hash for deduplication. 
     BLOCKS until processing is complete, then returns the result.
     
-    If an equivalent audio + task + language + encode job is already queued or
-    processing, waits for that job and returns the same result.
+    If an equivalent audio + task + language + encode + video_file job is already
+    queued or processing, waits for that job and returns the same result.
     """
-    task_id = None
-
     try:
         # Unknown values are tolerated rather than rejected (main returned an error for an unknown task).
         if task not in ("transcribe", "translate"):
@@ -1565,11 +1581,11 @@ async def asr(
             final_language = force_detected_language_to.to_iso_639_1()
             logging.info(f"Forcing detected language to {force_detected_language_to}")
 
-        # Identity covers only what changes inference. video_file stays on the job
-        # for the timestamp offset and display name, but never as the queue key:
-        # an upload must not be satisfied by an unrelated local file job.
+        # Identity covers what changes inference and is namespaced away from local
+        # file paths: an upload must not be satisfied by an unrelated file job.
+        # video_file is included because the worker derives its timestamp offset.
         audio_hash = generate_audio_hash(file_content, task, final_language)
-        task_id = _upload_task_key("asr", audio_hash, encode)
+        task_id = _upload_task_key("asr", audio_hash, encode, video_file)
         logging.debug(f"Generated audio hash: {audio_hash} for ASR request")
 
         # Queue the ASR task (or join the equivalent one already queued/processing)
@@ -1637,7 +1653,6 @@ async def openai_transcriptions(
     temperature: float = Form(default=0.0),
 ):
     """OpenAI-compatible transcription endpoint (/v1/audio/transcriptions)."""
-    task_id = None
     valid_formats = {"json", "text", "srt", "vtt", "verbose_json"}
     if response_format not in valid_formats:
         return {"error": f"response_format must be one of {sorted(valid_formats)}"}
@@ -1694,7 +1709,6 @@ async def openai_translations(
     temperature: float = Form(default=0.0),
 ):
     """OpenAI-compatible translation endpoint (/v1/audio/translations). Always translates to English."""
-    task_id = None
     valid_formats = {"json", "text", "srt", "vtt", "verbose_json"}
     if response_format not in valid_formats:
         return {"error": f"response_format must be one of {sorted(valid_formats)}"}
@@ -3294,10 +3308,6 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
 
     try:
 
-        # Check if the file is an audio file before trying to extract audio
-        file_name, file_extension = os.path.splitext(file_path)
-        is_audio_file = is_audio_file_extension(file_extension)
-
         extracted_audio_file = handle_multiple_audio_tracks(file_path, force_language, audio_tracks=audio_tracks)
         display_name = os.path.basename(file_path)
 
@@ -3347,14 +3357,12 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
         appendLine(result)
 
         output_language = LanguageCode.from_string(result.language)
-        subtitle_file_path = ""
+        subtitle_file_path = planned_subtitle_path(file_path, output_language)
 
-        # If it is an audio file, write the LRC file
-        if is_audio_file and lrc_for_audio_files:
-            subtitle_file_path = file_name + '.lrc'
+        # Audio files with LRC enabled get an LRC; everything else gets the named SRT.
+        if subtitle_file_path.endswith('.lrc'):
             write_lrc(result, subtitle_file_path)
         else:
-            subtitle_file_path = name_subtitle(file_path, output_language)
             segments_to_srt(result.segments, filepath=subtitle_file_path)
 
         # Trigger the downstream webhook
@@ -3411,20 +3419,34 @@ def name_subtitle(file_path: str, language: LanguageCode) -> str:
     
     return f"{os.path.splitext(file_path)[0]}{subgen_part}{model_part}.{lang_part}.srt"
     
+def planned_subtitle_path(file_path: str, language: LanguageCode) -> str:
+    """The subtitle path this job writes: the LRC for audio when enabled, else the named SRT."""
+    base_name, file_ext = os.path.splitext(os.path.basename(file_path))
+    if is_audio_file_extension(file_ext) and lrc_for_audio_files:
+        return os.path.join(os.path.dirname(file_path), f"{base_name}.lrc")
+    return name_subtitle(file_path, language)
+
+
 def _planned_subtitle_exists(file_path: str, language: LanguageCode) -> bool:
-    """Has the exact subtitle we would write appeared since this job was admitted?
+    """Has a subtitle covering this job appeared since it was admitted?
 
     Workers can wait hours behind a backlog, so a sidecar may have been written by
-    another producer or a previous run in the meantime. Only the exact planned output
-    is checked, and only while SKIP_IF_TARGET_SUBTITLES_EXIST is on: the full skip
-    rules stay at admission so an explicit forced request is not re-policed.
+    another producer or a previous run in the meantime. Only checked while
+    SKIP_IF_TARGET_SUBTITLES_EXIST is on: the full skip rules stay at admission so an
+    explicit forced request is not re-policed.
     """
     if not skip_if_target_subtitle_exists:
         return False
-    base_name, file_ext = os.path.splitext(os.path.basename(file_path))
-    if is_audio_file_extension(file_ext) and lrc_for_audio_files:
-        return os.path.exists(os.path.join(os.path.dirname(file_path), f"{base_name}.lrc"))
-    return os.path.exists(name_subtitle(file_path, language))
+    planned = planned_subtitle_path(file_path, language)
+    if os.path.exists(planned):
+        return True
+    if planned.endswith(".lrc"):
+        return False  # the job writes LRC; an existing SRT does not cover it
+    # The writer names the SRT from the language the backend detects, which can
+    # differ from the requested one, so also accept a sidecar in this language.
+    return has_external_subtitle_in_language(
+        file_path, language, recursion=True,
+        only_match_subgen_subtitles=only_match_subgen_subtitles)
 
 
 def handle_multiple_audio_tracks(file_path: str, language: LanguageCode | None = None, audio_tracks=None) -> bytes | None:
@@ -3946,24 +3968,29 @@ def restore_queue() -> int:
     """
     saved = task_queue.take_saved()
     queued = 0
+    resolved = set()  # records this replay reached; anything else stays on disk
     try:
         for rec in saved:
             path = rec.pop("path")
-            rec.pop("type", None)
-            ttype = rec.pop("transcribe_or_translate", None) or transcribe_or_translate
-            lang = LanguageCode.from_string(rec.pop("force_language", None) or "")
-            # Credentials are not persisted; use whatever is configured now.
-            if 'plex_item_id' in rec:
-                rec['plex_token'] = plextoken
-            if 'jellyfin_item_id' in rec:
-                rec['jellyfin_token'] = jellyfintoken
             try:
+                rec.pop("type", None)
+                ttype = rec.pop("transcribe_or_translate", None) or transcribe_or_translate
+                lang = LanguageCode.from_string(rec.pop("force_language", None) or "")
+                # Credentials are not persisted; use whatever is configured now and
+                # never replay a token left in an older snapshot.
+                for secret in _SECRET_JOB_FIELDS:
+                    rec.pop(secret, None)
+                if 'plex_item_id' in rec:
+                    rec['plex_token'] = plextoken
+                if 'jellyfin_item_id' in rec:
+                    rec['jellyfin_token'] = jellyfintoken
                 if os.path.isfile(path) and gen_subtitles_queue(path, ttype, lang, **rec):
                     queued += 1
             except Exception as e:
                 logging.warning(f"Couldn't restore queued job {path}: {e}")
+            resolved.add(path)
     finally:
-        task_queue.finish_restore()
+        task_queue.finish_restore(resolved)
     if saved:
         logging.info(f"Restored {queued} of {len(saved)} queued file(s) from the last run")
     return queued
@@ -4040,7 +4067,7 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
                 return True
 
         # Check: Does the exact file Subgen intends to create already exist?
-        expected_output = name_subtitle(file_path, target_language)
+        expected_output = planned_subtitle_path(file_path, target_language)
         if os.path.exists(expected_output):
             logging.info(f"Skipping {base_name}: Generated subtitle '{os.path.basename(expected_output)}' already exists.")
             return True
@@ -5561,7 +5588,11 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
         logging.info("Finished searching and queueing files for transcription. Now watching for new files.")
 
     # Say explicitly what a scan did. A 200 with nothing queued used to look silent (#353).
-    if summary["files_found"] == 0:
+    # Errors come first: a missing or unreadable folder must not read as an empty one.
+    if summary["errors"]:
+        summary["message"] = (f"Scan finished with {summary['errors']} error(s): "
+                              f"{summary['queued']} of {summary['files_found']} files queued. Check the log for paths.")
+    elif summary["files_found"] == 0:
         summary["message"] = "No media files found."
     elif summary["queued"] == 0:
         summary["message"] = ("No files were queued: what was found had no audio, was not media, "

@@ -32,6 +32,14 @@ def test_upload_key_includes_encode():
     assert _upload_task_key("asr", "abc", True) != _upload_task_key("asr", "abc", False)
 
 
+def test_upload_key_includes_the_video_source():
+    # video_file drives the timestamp offset applied to the result, so two sources
+    # must never share one job.
+    assert _upload_task_key("asr", "abc", True, "/tv/a.mkv") != _upload_task_key("asr", "abc", True, "/tv/b.mkv")
+    assert _upload_task_key("asr", "abc", True, "/tv/a.mkv") == _upload_task_key("asr", "abc", True, "/tv/a.mkv")
+    assert _upload_task_key("asr", "abc", True) != _upload_task_key("asr", "abc", True, "/tv/a.mkv")
+
+
 def test_upload_key_is_stable_for_same_inputs():
     assert _upload_task_key("oai", "abc", True) == _upload_task_key("oai", "abc", True)
 
@@ -54,6 +62,7 @@ def test_equivalent_request_joins_the_active_job(monkeypatch):
     first = _queue_upload_job(_job())
     second = _queue_upload_job(_job())
     assert second is first
+    assert q.qsize() == 1
     assert q.get_active_item("k")["result_container"] is first
 
 

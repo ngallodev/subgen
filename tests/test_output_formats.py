@@ -81,9 +81,10 @@ class TestFormatTranscription:
 
 
 def _finish_immediately(item, *a, **k):
-    """Stand-in for task_queue.put: complete the task at once with RESULT."""
+    """Stand-in for task_queue.put_upload: complete the upload at once with RESULT."""
+    item["result_container"] = subgen.TaskResult()
     item["result_container"].set_result(RESULT)
-    return True
+    return item["result_container"]
 
 
 class TestAsrEndpointFormats:
@@ -95,13 +96,13 @@ class TestAsrEndpointFormats:
         ("json", lambda t: json.loads(t)["segments"][0]["start"] == 0.0),
     ])
     def test_asr_returns_requested_format(self, client, output, check):
-        with patch.object(subgen.task_queue, "put", side_effect=_finish_immediately):
+        with patch.object(subgen.task_queue, "put_upload", side_effect=_finish_immediately):
             resp = client.post(f"/asr?output={output}", files={"audio_file": ("a.wav", b"RIFF0000", "audio/wav")})
         assert resp.status_code == 200
         assert check(resp.text), resp.text
 
     def test_unknown_output_falls_back_to_srt(self, client):
-        with patch.object(subgen.task_queue, "put", side_effect=_finish_immediately):
+        with patch.object(subgen.task_queue, "put_upload", side_effect=_finish_immediately):
             resp = client.post("/asr?output=docx", files={"audio_file": ("a.wav", b"RIFF0000", "audio/wav")})
         assert resp.text.startswith("1\n00:00:00,000 -->")
 
@@ -111,13 +112,13 @@ class TestAsrEndpointFormats:
         def put(item, *a, **k):
             seen["task"] = item["task"]
             return _finish_immediately(item)
-        with patch.object(subgen.task_queue, "put", side_effect=put):
+        with patch.object(subgen.task_queue, "put_upload", side_effect=put):
             client.post("/asr?task=bogus", files={"audio_file": ("a.wav", b"RIFF0000", "audio/wav")})
         assert seen["task"] == "transcribe"
 
     @pytest.mark.parametrize("fmt", ["json", "text", "srt", "vtt", "verbose_json"])
     def test_openai_transcriptions_formats(self, client, fmt):
-        with patch.object(subgen.task_queue, "put", side_effect=_finish_immediately):
+        with patch.object(subgen.task_queue, "put_upload", side_effect=_finish_immediately):
             resp = client.post("/v1/audio/transcriptions", data={"response_format": fmt},
                                files={"file": ("a.wav", b"RIFF0000", "audio/wav")})
         assert resp.status_code == 200

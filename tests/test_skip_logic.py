@@ -11,7 +11,6 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-import pytest
 from unittest.mock import patch, MagicMock
 import subgen
 from subgen import should_skip_file
@@ -387,3 +386,20 @@ class TestPlannedSubtitleRecheck:
         song.touch()
         (tmp_path / "song.lrc").touch()
         assert subgen._planned_subtitle_exists(str(song), LanguageCode.NONE) is True
+
+    def test_sidecar_in_requested_language_counts(self, monkeypatch, tmp_path):
+        # The writer names the SRT from the detected language, which can differ from
+        # the requested one, so an existing sidecar in the requested language counts.
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        video = tmp_path / "show.mkv"
+        video.touch()
+        (tmp_path / "show.en.srt").touch()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.ENGLISH) is True
+
+    def test_lrc_only_matches_lrc(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "lrc_for_audio_files", True)
+        song = tmp_path / "song.mp3"
+        song.touch()
+        (tmp_path / "song.en.srt").touch()
+        assert subgen._planned_subtitle_exists(str(song), LanguageCode.ENGLISH) is False
