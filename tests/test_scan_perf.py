@@ -49,6 +49,37 @@ def _decisions(root, monkeypatch):
     return out
 
 
+def test_prefetch_window_caps_a_single_large_directory(tmp_path, monkeypatch):
+    """The per-worker lookahead bounds outstanding probes even when one directory is huge."""
+    root = tmp_path / "big"
+    root.mkdir()
+    for i in range(100):
+        (root / f"f{i:03}.mkv").touch()
+
+    pools = []
+
+    class RecordingPool:
+        def __init__(self, *args, **kwargs):
+            self.submitted = 0
+            pools.append(self)
+
+        def submit(self, *args, **kwargs):
+            self.submitted += 1
+            return object()
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            pass
+
+    monkeypatch.setattr(subgen, "ThreadPoolExecutor", RecordingPool)
+    monkeypatch.setattr(subgen, "path_mapping", lambda p: p)
+
+    workers = 2
+    walked = list(subgen._walk_with_prefetch(str(root), None, workers))
+    assert [r for r, _ in walked] == [str(root)]
+    assert set(walked[0][1]) == set(os.listdir(root))
+    assert pools and pools[0].submitted <= workers * subgen._PROBE_LOOKAHEAD_PER_WORKER
+
+
 def test_external_subtitle_decisions_identical_with_cache(tmp_path, monkeypatch):
     root = _tree(tmp_path / "lib")
     stock = _decisions(str(root), monkeypatch)
