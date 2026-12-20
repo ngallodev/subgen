@@ -605,23 +605,26 @@ def transcription_worker():
             elif task_type == "asr":
                 asr_task_worker(task)
             else: # transcribe
-                gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'))
-                
-                # --- METADATA REFRESH LOGIC ---
-                if 'plex_item_id' in task:
-                    try:
-                        logging.info(f"Refreshing Plex Metadata for item {task['plex_item_id']}")
-                        refresh_plex_metadata(task['plex_item_id'], task['plex_server'], task['plex_token'])
-                    except Exception as e:
-                        logging.error(f"Failed to refresh Plex metadata: {e}")
-                
-                if 'jellyfin_item_id' in task:
-                    try:
-                        logging.info(f"Refreshing Jellyfin Metadata for item {task['jellyfin_item_id']}")
-                        refresh_jellyfin_metadata(task['jellyfin_item_id'], task['jellyfin_server'], task['jellyfin_token'])
-                    except Exception as e:
-                        logging.error(f"Failed to refresh Jellyfin metadata: {e}")
-                # ------------------------------
+                if _planned_subtitle_exists(task['path'], task['force_language']):
+                    logging.info(f"Skipping {display_name}: the planned subtitle appeared while the job waited in the queue.")
+                else:
+                    gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'))
+                    
+                    # --- METADATA REFRESH LOGIC ---
+                    if 'plex_item_id' in task:
+                        try:
+                            logging.info(f"Refreshing Plex Metadata for item {task['plex_item_id']}")
+                            refresh_plex_metadata(task['plex_item_id'], task['plex_server'], task['plex_token'])
+                        except Exception as e:
+                            logging.error(f"Failed to refresh Plex metadata: {e}")
+                    
+                    if 'jellyfin_item_id' in task:
+                        try:
+                            logging.info(f"Refreshing Jellyfin Metadata for item {task['jellyfin_item_id']}")
+                            refresh_jellyfin_metadata(task['jellyfin_item_id'], task['jellyfin_server'], task['jellyfin_token'])
+                        except Exception as e:
+                            logging.error(f"Failed to refresh Jellyfin metadata: {e}")
+                    # ------------------------------
             
             # Status for FINISH log
             elapsed = time.time() - start_time
@@ -3235,6 +3238,22 @@ def name_subtitle(file_path: str, language: LanguageCode) -> str:
     
     return f"{os.path.splitext(file_path)[0]}{subgen_part}{model_part}.{lang_part}.srt"
     
+def _planned_subtitle_exists(file_path: str, language: LanguageCode) -> bool:
+    """Has the exact subtitle we would write appeared since this job was admitted?
+
+    Workers can wait hours behind a backlog, so a sidecar may have been written by
+    another producer or a previous run in the meantime. Only the exact planned output
+    is checked, and only while SKIP_IF_TARGET_SUBTITLES_EXIST is on: the full skip
+    rules stay at admission so an explicit forced request is not re-policed.
+    """
+    if not skip_if_target_subtitle_exists:
+        return False
+    base_name, file_ext = os.path.splitext(os.path.basename(file_path))
+    if is_audio_file_extension(file_ext) and lrc_for_audio_files:
+        return os.path.exists(os.path.join(os.path.dirname(file_path), f"{base_name}.lrc"))
+    return os.path.exists(name_subtitle(file_path, language))
+
+
 def handle_multiple_audio_tracks(file_path: str, language: LanguageCode | None = None, audio_tracks=None) -> bytes | None:
     """
     Handles the possibility of a media file having multiple audio tracks.
@@ -5269,6 +5288,17 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
     if monitor:
         _watch_folders(transcribe_folders)
         logging.info("Finished searching and queueing files for transcription. Now watching for new files.")
+
+    # Say explicitly what a scan did. A 200 with nothing queued used to look silent (#353).
+    if summary["files_found"] == 0:
+        summary["message"] = "No media files found."
+    elif summary["queued"] == 0:
+        summary["message"] = ("No files were queued: what was found had no audio, was not media, "
+                              "was already queued, or matched a skip rule.")
+        logging.warning(f"/batch: {summary['files_found']} files found but none were queued "
+                        f"(no audio, not media, already queued, or skipped).")
+    else:
+        summary["message"] = f"{summary['queued']} of {summary['files_found']} files queued."
     return summary
 
 

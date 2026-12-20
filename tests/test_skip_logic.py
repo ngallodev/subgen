@@ -355,3 +355,35 @@ class TestSkipStartupScan:
         scans, restores = self._run_startup(monkeypatch)
         assert scans == [(str(tmp_path),)], "lifespan must scan when SKIP_STARTUP_SCAN=False"
         assert restores == [1]
+
+
+class TestPlannedSubtitleRecheck:
+    """A job that waited in the queue re-checks its exact planned output before running."""
+
+    def test_true_when_exact_output_exists(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        video = tmp_path / "show.mkv"
+        video.touch()
+        open(subgen.name_subtitle(str(video), LanguageCode.ENGLISH), "w").close()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.ENGLISH) is True
+
+    def test_false_when_output_missing(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        video = tmp_path / "show.mkv"
+        video.touch()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.ENGLISH) is False
+
+    def test_false_when_setting_disabled(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", False)
+        video = tmp_path / "show.mkv"
+        video.touch()
+        open(subgen.name_subtitle(str(video), LanguageCode.ENGLISH), "w").close()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.ENGLISH) is False
+
+    def test_lrc_counts_for_audio_files(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "lrc_for_audio_files", True)
+        song = tmp_path / "song.mp3"
+        song.touch()
+        (tmp_path / "song.lrc").touch()
+        assert subgen._planned_subtitle_exists(str(song), LanguageCode.NONE) is True
