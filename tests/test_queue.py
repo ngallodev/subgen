@@ -555,6 +555,33 @@ class TestShutdown:
             q.get(block=True, timeout=5, stop=stop)
         assert time.monotonic() - started < 2
 
+    def test_job_put_after_stop_is_left_queued(self, q):
+        import queue as _queue
+        stop = threading.Event()
+        outcome = []
+
+        def worker():
+            try:
+                outcome.append(q.get(block=True, timeout=5, stop=stop))
+            except _queue.Empty:
+                outcome.append("empty")
+
+        t = threading.Thread(target=worker)
+        t.start()
+        time.sleep(0.1)  # let the worker block inside the heap wait
+        stop.set()
+        q.put(_task("/a.mkv"))
+        t.join(2)
+        assert outcome == ["empty"]
+        assert q.get_queued_tasks() == ["/a.mkv"]
+        assert q.processing_count() == 0 and q.stats()["dequeued"] == 0
+        assert q.unfinished_tasks == 1
+        item = q.get()
+        assert item["path"] == "/a.mkv"
+        q.task_done()
+        assert q.unfinished_tasks == 0
+        q.join()
+
     def test_restore_stops_on_shutdown_and_keeps_records(self, tmp_path, monkeypatch):
         f = tmp_path / "queue.json"
         records = [{"path": "/tv/a.mkv", "type": "transcribe"}, {"path": "/tv/b.mkv", "type": "transcribe"}]

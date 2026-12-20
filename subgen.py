@@ -658,10 +658,12 @@ class DeduplicatedQueue(queue.PriorityQueue):
 
         With `stop` (a threading.Event), the wait ends without taking a job once it
         is set: workers blocked here during shutdown exit promptly and leave the
-        backlog in the heap instead of starting one more transcription.
+        backlog in the heap instead of starting one more transcription. The stop check
+        runs after the dequeue, under _lock, so a job taken just as stop was set goes
+        back into the heap instead of being started.
         """
         if stop is None:
-            _priority, _seq, item = super().get(block, timeout)
+            entry = super().get(block, timeout)
         else:
             deadline = None if timeout is None else time.monotonic() + timeout
             while True:
@@ -674,12 +676,22 @@ class DeduplicatedQueue(queue.PriorityQueue):
                     if remaining <= 0:
                         raise queue.Empty
                 try:
-                    _priority, _seq, item = super().get(block, remaining)
+                    entry = super().get(block, remaining)
                     break
                 except queue.Empty:
                     if not block:
                         raise
+        _priority, _seq, item = entry
         with self._lock:
+            if stop is not None and stop.is_set():
+                # Shutdown began while this call was waiting. Put the same entry back at
+                # its old position. Use _put under the mutex, not put(): unfinished_tasks
+                # still counts this job (only task_done() lowers it), so put() would
+                # double-count it. Notifying the not_empty condition wakes other getters.
+                with self.mutex:
+                    self._put(entry)
+                    self.not_empty.notify()
+                raise queue.Empty
             task_id = item["path"]
             self._queued.discard(task_id)
             self._processing.add(task_id)
