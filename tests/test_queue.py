@@ -387,3 +387,48 @@ class TestAging:
         q = DeduplicatedQueue(persist_path=str(f), aging_seconds=10)
         q.put(_task("/tv/a.mkv"))
         assert "_arrival" not in json.loads(f.read_text())[0]
+
+
+class TestLockSplitAndStats:
+    def test_state_operations_do_not_wait_for_the_snapshot_write(self, tmp_path, monkeypatch):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        q.put(_task("/tv/seed.mkv"))
+
+        started = threading.Event()
+        release = threading.Event()
+        original = q._write_snapshot
+
+        def slow_write(records):
+            started.set()
+            release.wait(2)
+            original(records)
+
+        monkeypatch.setattr(q, "_write_snapshot", slow_write)
+        writer = threading.Thread(target=lambda: q.put(_task("/tv/slow.mkv")))
+        writer.start()
+        assert started.wait(2)
+
+        # The snapshot is being written, but _lock is free: a read and a
+        # non-persisted (ASR) put must not wait for the filesystem.
+        t0 = time.monotonic()
+        assert q.is_active("/tv/seed.mkv") is True
+        assert q.put({"path": "asr-1", "type": "asr"}) is True
+        elapsed = time.monotonic() - t0
+
+        release.set()
+        writer.join(2)
+        assert elapsed < 1.0, f"state operation blocked for {elapsed:.2f}s behind the write"
+        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/seed.mkv", "/tv/slow.mkv"]
+
+    def test_stats_count_admission_and_completion(self, tmp_path):
+        q = DeduplicatedQueue(persist_path=str(tmp_path / "queue.json"))
+        q.put(_task("/a.mkv"))
+        q.put(_task("/a.mkv"))  # rejected duplicate
+        item = q.get()
+        q.task_done()
+        q.mark_done(item)
+        stats = q.stats()
+        assert stats["admitted"] == 1 and stats["rejected"] == 1
+        assert stats["dequeued"] == 1 and stats["completed"] == 1
+        assert stats["persist_writes"] >= 2
