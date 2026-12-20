@@ -513,8 +513,12 @@ class DeduplicatedQueue(queue.PriorityQueue):
         return saved
 
     def is_idle(self):
-        with self._lock:
-            return self.empty() and len(self._processing) == 0
+        # unfinished_tasks is raised by put() and lowered by task_done(), all under the queue
+        # mutex, so it also covers the instant between get() popping an item from the heap and
+        # registering it in _processing. Checking empty() and _processing alone misses that
+        # window and could schedule model cleanup while a popped job is about to run.
+        with self.mutex:
+            return self.unfinished_tasks == 0
 
     def is_active(self, task_id):
         """Checks if a task_id is currently queued or processing."""
@@ -3868,8 +3872,7 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
     if not force_language and should_whisper_detect_audio_language:
         detect_task = {'path': file_path, 'type': "detect_language"}
         detect_task.update(task_kwargs)
-        task_queue.put(detect_task)
-        return True
+        return task_queue.put(detect_task)
 
     task = {
         'path': file_path,
@@ -3879,8 +3882,7 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
     }
     task.update(task_kwargs)
 
-    task_queue.put(task)
-    return True
+    return task_queue.put(task)
 
 def restore_queue() -> int:
     """Queue again the file jobs saved before the last shutdown. Normal skip rules apply, so a file
@@ -4178,12 +4180,17 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
     for file_name in listing.files:
         subtitle_name, ext = os.path.splitext(file_name)
 
-        # Ensure the subtitle name starts with the video name
-        if not subtitle_name.startswith(video_name):
+        # The subtitle must belong to this video: the exact stem, or the stem followed by a
+        # separator. A bare startswith() would let "episode2.eng.srt" count for "episode.mkv".
+        if subtitle_name == video_name:
+            remainder = ""
+        elif subtitle_name.startswith(video_name + "."):
+            remainder = subtitle_name[len(video_name) + 1:]
+        else:
             continue
 
         # Extract parts after video filename
-        subtitle_parts = subtitle_name[len(video_name):].lstrip(".").split(".")
+        subtitle_parts = remainder.split(".") if remainder else []
 
         # Forced subtitles only cover a small portion of dialogue, so (as with
         # embedded forced tracks) they don't count as full coverage. Check the
@@ -5379,6 +5386,10 @@ def _walk_with_prefetch(path, onerror, workers):
                 root, files = item
                 submitted = 0
                 for file in files:
+                    # Cap the whole window here too: one huge directory must not submit every
+                    # file just because the check before the walk only saw a small `pending`.
+                    if ahead + submitted >= window:
+                        break
                     if has_video_extension(file) or has_audio_extension(file):
                         pool.submit(probe_cache.get_facts, path_mapping(os.path.join(root, file)), ffmpeg.probe,
                                     speculative=True)
