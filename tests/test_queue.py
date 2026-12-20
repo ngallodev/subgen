@@ -338,3 +338,52 @@ class TestPersistence:
         assert subgen.restore_queue() == 1
         assert calls == [(str(video), "translate", subgen.LanguageCode.from_string("de"),
                           {"plex_item_id": "7", "plex_token": subgen.plextoken})]
+
+
+class TestAging:
+    """Aging key: base*W + arrival, with W=0 keeping strict priority."""
+
+    @staticmethod
+    def _job(path, task_type, arrival):
+        return {"path": path, "type": task_type, "_arrival": arrival}
+
+    def test_zero_keeps_strict_priority(self):
+        q = DeduplicatedQueue(aging_seconds=0)
+        q.put(self._job("/file.mkv", "transcribe", 0))
+        q.put(self._job("asr-1", "asr", 100))
+        assert q.get()["type"] == "asr"
+
+    def test_old_file_overtakes_new_asr(self):
+        q = DeduplicatedQueue(aging_seconds=10)
+        q.put(self._job("/file.mkv", "transcribe", 0))   # key 2*10 + 0
+        q.put(self._job("asr-1", "asr", 25))              # key 1*10 + 25
+        assert q.get()["type"] == "transcribe"
+
+    def test_recent_file_does_not_overtake_asr(self):
+        q = DeduplicatedQueue(aging_seconds=10)
+        q.put(self._job("/file.mkv", "transcribe", 20))  # key 40
+        q.put(self._job("asr-1", "asr", 25))              # key 35
+        assert q.get()["type"] == "asr"
+
+    def test_fifo_within_a_lane(self):
+        q = DeduplicatedQueue(aging_seconds=10)
+        q.put(self._job("/a.mkv", "transcribe", 0))
+        q.put(self._job("/b.mkv", "transcribe", 5))
+        assert q.get()["path"] == "/a.mkv"
+
+    def test_handoff_inherits_arrival(self):
+        q = DeduplicatedQueue(aging_seconds=10)
+        detect = {"path": "/a.mkv", "type": "detect_language", "_arrival": 100}
+        q.put(detect)
+        popped = q.get()
+        follow = {"path": "/a.mkv", "type": "transcribe"}
+        q.handoff(popped, follow)
+        assert follow["_arrival"] == 100
+        q.put(self._job("/b.mkv", "transcribe", 111))  # key 131 vs the follow-up's 120
+        assert q.get()["path"] == "/a.mkv"
+
+    def test_arrival_is_not_persisted(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f), aging_seconds=10)
+        q.put(_task("/tv/a.mkv"))
+        assert "_arrival" not in json.loads(f.read_text())[0]
