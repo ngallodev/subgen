@@ -217,12 +217,59 @@ class TestPersistence:
         assert rec == {"path": "/tv/a.mkv", "type": "transcribe", "transcribe_or_translate": "translate",
                        "force_language": "de", "plex_item_id": "42"}
 
-    def test_take_saved_reads_and_clears(self, tmp_path):
+    def test_take_saved_keeps_records_until_finish_restore(self, tmp_path):
         f = tmp_path / "queue.json"
         f.write_text(json.dumps([{"path": "/tv/a.mkv", "type": "transcribe"}, {"nope": 1}]))
+        original = [{"path": "/tv/a.mkv", "type": "transcribe"}, {"nope": 1}]
         q = DeduplicatedQueue(persist_path=str(f))
         assert q.take_saved() == [{"path": "/tv/a.mkv", "type": "transcribe"}]
+        assert json.loads(f.read_text()) == original, \
+            "replay must not clear the durable list before the records are resolved"
+        q.finish_restore()
         assert json.loads(f.read_text()) == []
+
+    def test_second_stop_during_replay_keeps_unreplayed_records(self, tmp_path):
+        f = tmp_path / "queue.json"
+        original = [{"path": "/tv/a.mkv", "type": "transcribe"}, {"path": "/tv/b.mkv", "type": "transcribe"}]
+        f.write_text(json.dumps(original))
+        first = DeduplicatedQueue(persist_path=str(f))
+        assert first.take_saved() == original
+        # crash before finish_restore: the next process must see the same records
+        second = DeduplicatedQueue(persist_path=str(f))
+        assert second.take_saved() == original
+
+    def test_no_save_during_replay_and_one_save_after(self, tmp_path):
+        f = tmp_path / "queue.json"
+        f.write_text(json.dumps([{"path": "/tv/old.mkv", "type": "transcribe"}]))
+        q = DeduplicatedQueue(persist_path=str(f))
+        q.take_saved()
+        q.put(_task("/tv/new.mkv"))
+        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/old.mkv"]
+        q.finish_restore()
+        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/new.mkv"]
+
+    def test_handoff_replaces_the_job_in_one_save(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        detect = {"path": "/tv/a.mkv", "type": "detect_language"}
+        q.put(detect)
+        popped = q.get()
+        q.task_done()
+        follow_up = {"path": "/tv/a.mkv", "type": "transcribe",
+                     "transcribe_or_translate": "transcribe", "force_language": None}
+        q.handoff(popped, follow_up)
+        assert q.get_active_item("/tv/a.mkv") is follow_up
+        assert json.loads(f.read_text()) == [{"path": "/tv/a.mkv", "type": "transcribe",
+                                             "transcribe_or_translate": "transcribe", "force_language": None}]
+        assert q.unfinished_tasks == 1
+
+    def test_credentials_not_persisted(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        q.put({"path": "/tv/a.mkv", "type": "transcribe", "plex_item_id": "1", "plex_token": "secret",
+               "jellyfin_item_id": "2", "jellyfin_token": "secret2"})
+        assert json.loads(f.read_text()) == [{"path": "/tv/a.mkv", "type": "transcribe",
+                                              "plex_item_id": "1", "jellyfin_item_id": "2"}]
 
     def test_unreadable_file_ignored(self, tmp_path):
         f = tmp_path / "queue.json"
@@ -246,4 +293,5 @@ class TestPersistence:
         monkeypatch.setattr(subgen, "task_queue", DeduplicatedQueue(persist_path=str(f)))
         monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda p, t, l, **kw: calls.append((p, t, l, kw)) or True)
         assert subgen.restore_queue() == 1
-        assert calls == [(str(video), "translate", subgen.LanguageCode.from_string("de"), {"plex_item_id": "7"})]
+        assert calls == [(str(video), "translate", subgen.LanguageCode.from_string("de"),
+                          {"plex_item_id": "7", "plex_token": subgen.plextoken})]
