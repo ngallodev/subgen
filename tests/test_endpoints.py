@@ -39,7 +39,7 @@ class TestStatus:
     def test_exposes_queue_counters(self, client):
         body = client.get("/status").json()
         assert {"admitted", "rejected", "dequeued", "completed", "handoffs",
-                "persist_writes", "persist_failures"} <= set(body["queue"])
+                "persist_writes", "persist_failures", "joined"} <= set(body["queue"])
 
 
 # ---------------------------------------------------------------------------

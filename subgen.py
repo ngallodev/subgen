@@ -476,7 +476,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._dirty = False
         self._persist_generation = 0
         self._persist_write_lock = Lock()  # one writer at a time, outside _lock
-        self._stats = {"admitted": 0, "rejected": 0, "dequeued": 0, "completed": 0,
+        # Job counters: admitted counts every job inserted (file put, new upload, handoff follow-up);
+        # completed counts every job retired (mark_done, and the first stage of a handoff); joined
+        # counts upload requests that joined an active job. admitted - completed == queued + processing.
+        self._stats = {"admitted": 0, "rejected": 0, "dequeued": 0, "completed": 0, "joined": 0,
                        "handoffs": 0, "persist_writes": 0, "persist_failures": 0}
         # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
         # that arrives first (watcher, HTTP request) rewrites the file with them still in it.
@@ -588,6 +591,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
         seq = self._seq
         self._seq += 1
         super().put((key, seq, item), block, timeout)
+        self._stats["admitted"] += 1
         self._queued.add(task_id)
         self._active_items[task_id] = item
         rec = _persist_record(item) if self._persist_path else None
@@ -616,7 +620,6 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 self._stats["rejected"] += 1
                 return False
             needs_save = self._insert_locked(item, block, timeout)
-            self._stats["admitted"] += 1
         if needs_save:
             self._flush()
         return True
@@ -639,6 +642,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 if container is None:
                     raise RuntimeError(f"active upload job {task_id} has no result container")
                 logging.debug(f"Joining active job {task_id}")
+                self._stats["joined"] += 1
                 return container
             if task_id in self._queued or task_id in self._processing:
                 raise RuntimeError(f"upload job {task_id} is active without a tracked item")
@@ -707,6 +711,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
             next_item["_arrival"] = time.monotonic() if inherited is None else inherited
         with self._lock:
             removed = self._retire_locked(old_item)
+            self._stats["completed"] += 1
             if task_id in self._queued or task_id in self._processing:
                 # A concurrent producer already owns the key; keep its job.
                 needs_save = removed and self._save()

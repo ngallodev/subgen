@@ -496,6 +496,46 @@ class TestLockSplitAndStats:
         assert sorted(r["path"] for r in json.loads(f.read_text())) == sorted(q.get_queued_tasks())
 
 
+class TestCounters:
+    """admitted - completed == queued + processing, across file jobs, uploads and handoffs."""
+
+    def _assert_invariant(self, q):
+        stats = q.stats()
+        assert stats["admitted"] - stats["completed"] == q.queued_count() + q.processing_count()
+
+    def test_file_upload_join_and_handoff_are_counted(self, tmp_path):
+        q = DeduplicatedQueue(persist_path=str(tmp_path / "queue.json"))
+        upload = {"path": "up1", "type": "asr", "audio_content": b"x"}
+
+        assert q.put(_task("/tv/a.mkv", "detect_language")) is True
+        self._assert_invariant(q)
+        assert q.stats()["admitted"] == 1
+
+        first = q.put_upload(dict(upload))
+        joined = q.put_upload(dict(upload))
+        assert joined is first
+        stats = q.stats()
+        assert stats["admitted"] == 2 and stats["joined"] == 1 and stats["completed"] == 0
+        self._assert_invariant(q)
+
+        detect = q.get()
+        assert detect["path"] == "/tv/a.mkv"
+        follow_up = _task("/tv/a.mkv")
+        assert q.handoff(detect, follow_up) is True
+        stats = q.stats()
+        assert stats["admitted"] == 3 and stats["completed"] == 1 and stats["handoffs"] == 1
+        self._assert_invariant(q)
+
+        for _ in range(2):
+            item = q.get()
+            q.mark_done(item)
+            q.task_done()
+        stats = q.stats()
+        assert stats["admitted"] == 3 and stats["completed"] == 3 and stats["joined"] == 1
+        assert q.queued_count() == 0 and q.processing_count() == 0
+        self._assert_invariant(q)
+
+
 class TestShutdown:
     def test_get_with_stop_leaves_the_backlog(self, q):
         import queue as _queue
