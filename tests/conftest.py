@@ -6,7 +6,10 @@ subgen.py starts worker threads at import time; they're daemon threads and are h
 """
 import os
 import sys
+import time
 from unittest.mock import MagicMock
+
+import pytest
 
 # Keep tests hermetic: with TRANSCRIBE_BACKEND=auto, a whisper-cli on PATH would select
 # whisper.cpp and download real models. Tests that need whisper.cpp set it explicitly.
@@ -43,19 +46,18 @@ if isinstance(sys.modules["ffmpeg"], MagicMock):
 sys.modules["faster_whisper"].__version__ = "1.0.0"
 
 
-import pytest
-
-
 @pytest.fixture(autouse=True)
-def _clear_active_jobs():
-    """Isolate the global queue's active-job map between tests.
+def _drain_active_jobs():
+    """Let the global queue go idle between tests.
 
     An active entry outlives the HTTP response until its worker marks the job done,
-    so an identical upload in the next test could otherwise join the previous
-    test's result. mark_done is identity-guarded, so clearing is safe.
+    so an identical upload in the next test could otherwise join the previous test's
+    result. Waiting for idle keeps the queue's own bookkeeping consistent instead of
+    clearing one map behind its back.
     """
     yield
     import subgen
     q = subgen.task_queue
-    with q._lock:
-        q._active_items.clear()
+    deadline = time.monotonic() + 10
+    while not q.is_idle() and time.monotonic() < deadline:
+        time.sleep(0.01)

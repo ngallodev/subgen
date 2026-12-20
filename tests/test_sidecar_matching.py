@@ -9,7 +9,6 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-import subgen
 from language_code import LanguageCode
 from subgen import has_external_subtitle_in_language
 
@@ -39,4 +38,19 @@ def test_dotted_stem_still_counts(tmp_path):
 
 def test_prefix_sharing_a_dotted_stem_does_not_count(tmp_path):
     video = _make(tmp_path, "Movie.2020.mkv", "Movie.20201.en.srt")
+    assert has_external_subtitle_in_language(video, LanguageCode.ENGLISH) is False
+
+
+def test_dash_separator_counts(tmp_path):
+    video = _make(tmp_path, "episode.mkv", "episode-en.srt")
+    assert has_external_subtitle_in_language(video, LanguageCode.ENGLISH) is True
+
+
+def test_underscore_separator_counts(tmp_path):
+    video = _make(tmp_path, "episode.mkv", "episode_en.srt")
+    assert has_external_subtitle_in_language(video, LanguageCode.ENGLISH) is True
+
+
+def test_other_name_starting_with_the_stem_does_not_count(tmp_path):
+    video = _make(tmp_path, "episode.mkv", "episode2en.srt")
     assert has_external_subtitle_in_language(video, LanguageCode.ENGLISH) is False
