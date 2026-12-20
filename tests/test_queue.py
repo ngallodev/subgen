@@ -432,3 +432,15 @@ class TestLockSplitAndStats:
         assert stats["admitted"] == 1 and stats["rejected"] == 1
         assert stats["dequeued"] == 1 and stats["completed"] == 1
         assert stats["persist_writes"] >= 2
+
+
+def test_stop_workers_flushes_and_keeps_an_inflight_job(tmp_path, monkeypatch):
+    f = tmp_path / "queue.json"
+    q = DeduplicatedQueue(persist_path=str(f))
+    monkeypatch.setattr(subgen, "task_queue", q)
+    q.put(_task("/tv/a.mkv"))
+    item = q.get()  # in progress: still saved until mark_done
+    subgen._stop_workers(drain_seconds=0)
+    assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]
+    q.task_done()
+    q.mark_done(item)

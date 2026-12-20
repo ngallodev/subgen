@@ -322,7 +322,7 @@ Create two separate Webhooks in Tautulli pointing to `http://<your-ip>:9000/taut
 |---|---|---|
 | `TRANSCRIBE_DEVICE` | `cpu` | faster-whisper only (standalone installs): `cpu`, `gpu`, or `cuda`. whisper.cpp uses a GPU automatically; see `WHISPER_CPP_DEVICE`. |
 | `WHISPER_MODEL` | `medium` (`medium-q8_0` in the `cpu` image) | Model to use: `tiny`, `base`, `small`, `medium`, `large-v3`, `distil-large-v3`, `large-v3-turbo`, quantized versions like `large-v3-turbo-q5_0`, etc. See [Choosing a model](#-choosing-a-model). **`large-v3-turbo` does not support translation** (fine-tuned on transcription only) — use `large-v3` if `TRANSCRIBE_OR_TRANSLATE=translate`. |
-| `CONCURRENT_TRANSCRIPTIONS` | `2` | Number of files to process in parallel. With whisper.cpp each one loads its own copy of the model, so memory grows with this number. See [Speed, memory and concurrent transcriptions](#-speed-memory-and-concurrent-transcriptions). |
+| `CONCURRENT_TRANSCRIPTIONS` | `2` | Number of files to process in parallel. Folder scans, webhooks and `/asr` uploads share this pool; `/detect-language` runs on its own. With whisper.cpp each one loads its own copy of the model, so memory grows with this number. See [Speed, memory and concurrent transcriptions](#-speed-memory-and-concurrent-transcriptions). |
 | `WHISPER_THREADS` | *auto* / `4` | CPU threads per transcription. whisper.cpp: unset means the CPU cores are shared between `CONCURRENT_TRANSCRIPTIONS` (between 4 and 16 each, never more than the machine has cores). faster-whisper: `4`. |
 | `COMPUTE_TYPE` | `auto` | faster-whisper only. Precision quantization mapping (e.g., `float16`, `int8`). See [CTranslate2 docs](https://github.com/OpenNMT/CTranslate2/blob/master/docs/quantization.md). With whisper.cpp, pick a quantized model instead (e.g. `large-v3-turbo-q5_0`). |
 | `CLEAR_VRAM_ON_COMPLETE` | `True` | Do garbage collection and clear the model from VRAM when the queue is empty (after `MODEL_CLEANUP_DELAY`). With whisper.cpp this only matters with `WHISPER_CPP_SERVER=True`; otherwise each job loads and frees the model itself. |
@@ -559,7 +559,7 @@ curl -X POST http://<your-ip>:9000/v1/audio/transcriptions \
 
 ## 🪲 Known Issues
 * It uses trained AI models; there *will* occasionally be mistranslations or hallucinations, mostly over music and background noise (e.g. "Thank you.", "For more information", "Transcribed by ..."). With whisper.cpp, subgen drops cues that fall on silence and writes no subtitle for a file with no speech. Over music it can still invent text; `HALLUCINATION_FILTER` (on by default) removes looped phrases and known invented credits, but not every invented line.
-* The queue is kept in memory: files queued but not yet transcribed when the container stops are dropped. A webhook sent again, `/batch`, or the `TRANSCRIBE_FOLDERS` scan on the next start queues them again.
+* Queued file jobs are saved to `QUEUE_FILE` (under `MODEL_PATH` by default) and restored on the next start, including a job that was in progress when the container stopped. Uploads from Bazarr are not saved; Bazarr retries those itself. Watcher candidates that had not been admitted yet are picked up again by the watcher or the startup scan.
 * If a Bazarr request and a webhook arrive for the same file at once, subgen transcribes it once and returns the result to Bazarr, which saves the subtitle; subgen doesn't write a second copy.
 
 ## ❤️ Credits

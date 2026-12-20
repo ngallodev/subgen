@@ -313,12 +313,14 @@ def _startup_jobs():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _ensure_workers()
     threading.Thread(target=_startup_jobs, daemon=True).start()
     threading.Thread(target=preload_whisper_server, daemon=True, name='whisper-server-preload').start()
     try:
         yield
     finally:
-        stop_watching()
+        stop_watching()       # no new admissions
+        _stop_workers()       # bounded drain, then flush the queue
         stop_whisper_servers()
 
 app = FastAPI(lifespan=lifespan)
@@ -522,6 +524,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
                     if self._persist_generation == generation:
                         return
                     # Newer state landed while writing: one more write covers it.
+
+    def flush(self) -> None:
+        """Write any pending snapshot now (shutdown path)."""
+        self._flush()
 
     def _write_snapshot(self, records) -> None:
         try:
@@ -745,9 +751,13 @@ task_queue = DeduplicatedQueue(persist_path=queue_file)
 # TRANSCRIPTION WORKER
 # ============================================================================
 
+_worker_stop = threading.Event()
+_worker_threads = []
+
+
 def transcription_worker():
     """Main worker thread with centralized logging and status tracking."""
-    while True:
+    while not _worker_stop.is_set():
         task = None
         next_task = None
         try:
@@ -819,9 +829,32 @@ def transcription_worker():
                     task_queue.task_done()
                     delete_model()
 
+def _ensure_workers():
+    """Start the transcription pool if it isn't running (idempotent across lifespan cycles)."""
+    _worker_stop.clear()
+    # `is True`, not truthiness: a mocked thread in tests must not count as alive.
+    _worker_threads[:] = [t for t in _worker_threads if t.is_alive() is True]
+    for _ in range(max(0, concurrent_transcriptions - len(_worker_threads))):
+        t = threading.Thread(target=transcription_worker, daemon=True, name="transcription-worker")
+        t.start()
+        _worker_threads.append(t)
+
+
+def _stop_workers(drain_seconds: float = 1.0):
+    """Stop taking new jobs, give in-flight ones a bounded drain, then flush the queue.
+
+    A job still running after the drain stays saved from its put(), so the next
+    start restores it; daemon threads do not hold up process exit.
+    """
+    _worker_stop.set()
+    deadline = time.monotonic() + drain_seconds
+    for t in _worker_threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    task_queue.flush()
+
+
 # Create worker threads
-for _ in range(concurrent_transcriptions):
-    threading.Thread(target=transcription_worker, daemon=True).start()
+_ensure_workers()
 
 # Define a filter class to hide common logging we don't want to see
 class MultiplePatternsFilter(logging.Filter):
