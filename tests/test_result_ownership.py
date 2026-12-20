@@ -81,3 +81,24 @@ def test_different_keys_are_separate_jobs(monkeypatch):
     q = DeduplicatedQueue()
     monkeypatch.setattr(subgen, "task_queue", q)
     assert _queue_upload_job(_job("asr-a")) is not _queue_upload_job(_job("asr-b"))
+
+
+def test_upload_priority_mapping():
+    assert subgen._upload_priority(None) == 1
+    assert subgen._upload_priority(0) == 1  # 0 is the detect lane; uploads floor at 1
+    assert subgen._upload_priority(1) == 1
+    assert subgen._upload_priority(5) == 5
+    assert subgen._upload_priority(9) == 9
+
+
+def test_upload_key_includes_priority():
+    low = _upload_task_key("asr", "abc", True, None, 1)
+    high = _upload_task_key("asr", "abc", True, None, 5)
+    assert low != high
+
+
+def test_queue_honours_an_explicit_job_priority():
+    q = DeduplicatedQueue()
+    q.put({"path": "/a.mkv", "type": "transcribe", "priority": 0})
+    q.put({"path": "asr-1", "type": "asr"})
+    assert q.get()["path"] == "/a.mkv"
