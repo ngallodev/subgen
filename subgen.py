@@ -455,6 +455,14 @@ def _persist_record(item: dict):
     return rec
 
 
+# How a file job ended. Only the counters record this for now; nothing is persisted.
+OUTCOME_WRITTEN = "written"      # subtitle file written
+OUTCOME_NO_SPEECH = "no_speech"  # transcribed, no speech found, nothing written
+OUTCOME_SKIPPED = "skipped"      # planned subtitle already existed when the job was dequeued
+OUTCOME_FAILED = "failed"        # an error ended the job; a later run should retry it
+_FILE_OUTCOMES = (OUTCOME_WRITTEN, OUTCOME_NO_SPEECH, OUTCOME_SKIPPED, OUTCOME_FAILED)
+
+
 class DeduplicatedQueue(queue.PriorityQueue):
     """Queue that prevents duplicates, handles priority, and tracks status.
 
@@ -487,7 +495,8 @@ class DeduplicatedQueue(queue.PriorityQueue):
         # completed counts every job retired (mark_done, and the first stage of a handoff); joined
         # counts upload requests that joined an active job. admitted - completed == queued + processing.
         self._stats = {"admitted": 0, "rejected": 0, "dequeued": 0, "completed": 0, "joined": 0,
-                       "handoffs": 0, "persist_writes": 0, "persist_failures": 0}
+                       "handoffs": 0, "persist_writes": 0, "persist_failures": 0,
+                       "written": 0, "no_speech": 0, "skipped": 0, "failed": 0}
         # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
         # that arrives first (watcher, HTTP request) rewrites the file with them still in it.
         # Older snapshots may hold tokens or scheduling state; drop them here so a replayed job
@@ -752,10 +761,13 @@ class DeduplicatedQueue(queue.PriorityQueue):
             self._stats["dequeued"] += 1
         return item
 
-    def mark_done(self, item):
+    def mark_done(self, item, outcome=None):
+        """Retire a finished job; a file job passes its OUTCOME_* so the result is counted."""
         with self._lock:
             needs_save = self._retire_locked(item) and self._save()
             self._stats["completed"] += 1
+            if outcome in _FILE_OUTCOMES:
+                self._stats[outcome] += 1
         if needs_save:
             self._persist()
 
@@ -879,6 +891,7 @@ def transcription_worker():
     while not _worker_stop.is_set():
         task = None
         next_task = None
+        outcome = None
         try:
             task = task_queue.get(block=True, timeout=1, stop=_worker_stop)
             task_type = task.get("type", "transcribe")
@@ -900,10 +913,12 @@ def transcription_worker():
             elif task_type == "asr":
                 asr_task_worker(task)
             else: # transcribe
+                outcome = OUTCOME_FAILED  # replaced below unless an exception escapes
                 if _planned_subtitle_exists(task['path'], task['force_language']):
+                    outcome = OUTCOME_SKIPPED
                     logging.info(f"Skipping {display_name}: the planned subtitle appeared while the job waited in the queue.")
                 else:
-                    gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'))
+                    outcome = gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'))
 
                 # --- METADATA REFRESH LOGIC ---
                 # Runs for a skipped job too: the subtitle on disk is still new to the media server.
@@ -926,7 +941,7 @@ def transcription_worker():
             elapsed = time.time() - start_time
             m, s = divmod(int(elapsed), 60)
             remaining_queued = task_queue.queued_count()
-            logging.info(f"WORKER FINISH: [{task_type.upper():<10}] {display_name:^40} in {m}m {s}s | Remaining: {remaining_queued} queued")
+            logging.info(f"WORKER FINISH: [{task_type.upper():<10}] {display_name:^40} in {m}m {s}s | {outcome + ' | ' if outcome else ''}Remaining: {remaining_queued} queued")
 
         except queue.Empty:
             continue
@@ -944,7 +959,7 @@ def transcription_worker():
                         else:
                             logging.debug(f"Transcription already owned for: {next_task['path']}")
                     else:
-                        task_queue.mark_done(task)
+                        task_queue.mark_done(task, outcome)
                 finally:
                     task_queue.task_done()
                     delete_model()
@@ -3448,7 +3463,7 @@ def send_completion_webhook(source_file_path: str, subtitle_file_path: str, lang
     except Exception as e:
         logging.error(f"Failed to send completion webhook: {e}")
 
-def gen_subtitles(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, audio_tracks=None) -> None:
+def gen_subtitles(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, audio_tracks=None) -> str:
     """Generates subtitles for a video file.
 
     Args:
@@ -3456,6 +3471,11 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
         transcription_type: str - The type of transcription or translation to perform.
         force_language: LanguageCode - The language to force for transcription or translation.
         audio_tracks: Pre-fetched audio track list; fetched from file if not provided.
+
+    Returns:
+        OUTCOME_WRITTEN once the subtitle file exists (a failing completion webhook
+        does not change that), OUTCOME_NO_SPEECH if nothing was transcribed, or
+        OUTCOME_FAILED if an error ended the job.
     """
 
     try:
@@ -3498,7 +3518,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
 
         if not result.segments:
             logging.info(f"No speech found in {display_name}; no subtitle written.")
-            return
+            return OUTCOME_NO_SPEECH
 
         appendLine(result)
 
@@ -3513,9 +3533,11 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
 
         # Trigger the downstream webhook
         send_completion_webhook(file_path, subtitle_file_path, output_language, transcription_type)
+        return OUTCOME_WRITTEN
 
     except Exception as e:
         logging.error(f"Error processing or transcribing {file_path} in {force_language}: {e}")
+        return OUTCOME_FAILED
 
     finally:
         delete_model()
