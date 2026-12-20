@@ -321,7 +321,7 @@ class TestSkipStartupScan:
         """Run lifespan, then the startup thread's target inline. Returns (scans, restores)."""
         scans, restores, targets = [], [], []
         monkeypatch.setattr(subgen, "transcribe_existing", lambda *a, **k: scans.append(a))
-        monkeypatch.setattr(subgen, "restore_queue", lambda: restores.append(1))
+        monkeypatch.setattr(subgen, "restore_queue", lambda stop=None: restores.append(1))
 
         def fake_thread(*args, **kwargs):
             targets.append(kwargs.get("target"))

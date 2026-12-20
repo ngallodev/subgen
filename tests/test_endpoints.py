@@ -36,6 +36,11 @@ class TestStatus:
         resp = client.get("/status")
         assert "Subgen" in resp.json()["version"]
 
+    def test_exposes_queue_counters(self, client):
+        body = client.get("/status").json()
+        assert {"admitted", "rejected", "dequeued", "completed", "handoffs",
+                "persist_writes"} <= set(body["queue"])
+
 
 # ---------------------------------------------------------------------------
 # GET on POST-only endpoints
