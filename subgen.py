@@ -358,7 +358,15 @@ class TaskResult:
         """Block until result is ready. Returns True if completed, False if timeout."""
         return self.done.wait(timeout)
 
-def _upload_task_key(kind: str, audio_hash: str, encode: bool, source: str = None) -> str:
+def _upload_priority(value) -> int:
+    """Effective lane for an upload request. 0 is the detect lane, so uploads floor at 1."""
+    if value is None:
+        return 1
+    return max(1, min(9, int(value)))
+
+
+def _upload_task_key(kind: str, audio_hash: str, encode: bool, source: str = None,
+                     priority: int = 1) -> str:
     """Queue identity for an uploaded-audio job.
 
     Namespaced with a prefix so it is distinct from local file path keys. audio_hash
@@ -368,7 +376,7 @@ def _upload_task_key(kind: str, audio_hash: str, encode: bool, source: str = Non
     and word timestamps stay out: they are waiter-local formatting.
     """
     source_part = "nosrc" if not source else "src" + hashlib.sha256(source.encode("utf-8")).hexdigest()[:8]
-    return f"{kind}-{audio_hash}-{'enc' if encode else 'pcm'}-{source_part}"
+    return f"{kind}-{audio_hash}-{'enc' if encode else 'pcm'}-{source_part}-p{priority}"
 
 
 def _queue_upload_job(task: dict) -> TaskResult:
@@ -491,9 +499,12 @@ class DeduplicatedQueue(queue.PriorityQueue):
 
     @staticmethod
     def _priority(item):
+        # Priority: 0 (Detect), 1 (ASR), 2 (Transcribe). An explicit job priority wins.
+        explicit = item.get("priority")
+        if explicit is not None:
+            return explicit
         if _mermeow_mode() == "playback" and item.get("playback"):
             return 0
-        # Priority: 0 (Detect), 1 (ASR), 2 (Transcribe)
         task_type = item.get("type", "transcribe")
         return 0 if task_type == "detect_language" else (1 if task_type == "asr" else 2)
 
@@ -1567,13 +1578,15 @@ async def asr(
     encode: bool = Query(default=True, description="Encode audio first through ffmpeg"),
     output: Union[str, None] = Query(default="srt", json_schema_extra={"enum": ["txt", "vtt", "srt", "tsv", "json"]}),
     word_timestamps: bool = Query(default=False, description="Word-level timestamps"),
+    priority: Union[int, None] = Query(default=None, ge=0, le=9,
+        description="Queue priority 0-9, lower runs first (uploads floor at 1)"),
 ):
     """
     ASR endpoint that uses audio content hash for deduplication. 
     BLOCKS until processing is complete, then returns the result.
     
-    If an equivalent audio + task + language + encode + video_file job is already
-    queued or processing, waits for that job and returns the same result.
+    If an equivalent audio + task + language + encode + video_file + priority job is
+    already queued or processing, waits for that job and returns the same result.
     """
     try:
         # Unknown values are tolerated rather than rejected (main returned an error for an unknown task).
@@ -1608,8 +1621,9 @@ async def asr(
         # Identity covers what changes inference and is namespaced away from local
         # file paths: an upload must not be satisfied by an unrelated file job.
         # video_file is included because the worker derives its timestamp offset.
+        base_priority = _upload_priority(priority)
         audio_hash = generate_audio_hash(file_content, task, final_language)
-        task_id = _upload_task_key("asr", audio_hash, encode, video_file)
+        task_id = _upload_task_key("asr", audio_hash, encode, video_file, base_priority)
         logging.debug(f"Generated audio hash: {audio_hash} for ASR request")
 
         # Queue the ASR task (or join the equivalent one already queued/processing)
@@ -1624,6 +1638,7 @@ async def asr(
             'encode': encode,
             'output': output,
             'word_timestamps': word_timestamps,
+            'priority': base_priority,
         }
         task_result = _queue_upload_job(asr_task_data)
         logging.info(f"ASR task {task_id} queued or joined")
@@ -1675,6 +1690,7 @@ async def openai_transcriptions(
     prompt: Union[str, None] = Form(default=None),
     response_format: str = Form(default="json"),
     temperature: float = Form(default=0.0),
+    priority: int = Form(default=1, ge=0, le=9),
 ):
     """OpenAI-compatible transcription endpoint (/v1/audio/transcriptions)."""
     valid_formats = {"json", "text", "srt", "vtt", "verbose_json"}
@@ -1690,8 +1706,9 @@ async def openai_transcriptions(
         if force_detected_language_to:
             final_language = force_detected_language_to.to_iso_639_1()
 
+        base_priority = _upload_priority(priority)
         audio_hash = generate_audio_hash(file_content, "transcribe", final_language)
-        task_id = _upload_task_key("oai", audio_hash, True)
+        task_id = _upload_task_key("oai", audio_hash, True, None, base_priority)
 
         asr_task_data = {
             'path': task_id,
@@ -1703,6 +1720,7 @@ async def openai_transcriptions(
             'audio_content': file_content,
             'encode': True,
             'word_timestamps': response_format == 'verbose_json',
+            'priority': base_priority,
         }
         task_result = _queue_upload_job(asr_task_data)
         logging.info(f"OpenAI transcription task {task_id} queued or joined")
@@ -1731,6 +1749,7 @@ async def openai_translations(
     prompt: Union[str, None] = Form(default=None),
     response_format: str = Form(default="json"),
     temperature: float = Form(default=0.0),
+    priority: int = Form(default=1, ge=0, le=9),
 ):
     """OpenAI-compatible translation endpoint (/v1/audio/translations). Always translates to English."""
     valid_formats = {"json", "text", "srt", "vtt", "verbose_json"}
@@ -1742,8 +1761,9 @@ async def openai_translations(
         if not file_content:
             return {"error": "Audio file is empty"}
 
+        base_priority = _upload_priority(priority)
         audio_hash = generate_audio_hash(file_content, "translate", None)
-        task_id = _upload_task_key("oai", audio_hash, True)
+        task_id = _upload_task_key("oai", audio_hash, True, None, base_priority)
 
         asr_task_data = {
             'path': task_id,
@@ -1755,6 +1775,7 @@ async def openai_translations(
             'audio_content': file_content,
             'encode': True,
             'word_timestamps': response_format == 'verbose_json',
+            'priority': base_priority,
         }
         task_result = _queue_upload_job(asr_task_data)
         logging.info(f"OpenAI translation task {task_id} queued or joined")
