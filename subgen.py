@@ -464,6 +464,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persisted = {}     # path -> record, in queue order
         self._persist_warned = False
         self._replaying = False  # replay in progress: disk keeps the old snapshot, _save is a no-op
+        self._dirty = False
+        self._persist_generation = 0
+        self._persist_write_lock = Lock()  # one writer at a time, outside _lock
+        self._stats = {"admitted": 0, "rejected": 0, "dequeued": 0, "completed": 0,
+                       "handoffs": 0, "persist_writes": 0}
         # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
         # that arrives first (watcher, HTTP request) rewrites the file with them still in it.
         self._saved = self._read_saved()
@@ -480,17 +485,50 @@ class DeduplicatedQueue(queue.PriorityQueue):
             return []
         return [r for r in saved if isinstance(r, dict) and r.get("path")]
 
-    def _save(self):
-        """Write the persisted jobs. Caller holds self._lock."""
+    def _save(self) -> bool:
+        """Mark the snapshot dirty. Caller holds self._lock; _flush() does the write.
+
+        Returns True when a write is needed. Keeping the JSON and filesystem work
+        out of _lock means a producer only waits for the state change, not for a
+        full snapshot write.
+        """
         if not self._persist_path or self._replaying:
             # During replay the previous snapshot stays authoritative on disk: if we
             # stop again, unreplayed records are still there. finish_restore() writes.
+            return False
+        self._dirty = True
+        self._persist_generation += 1
+        return True
+
+    def _flush(self) -> None:
+        """Write the newest snapshot outside _lock, coalescing concurrent callers.
+
+        A caller returns only after a write that includes its own generation, so
+        the durability guarantee (survive a process stop) still holds on return.
+        """
+        if not self._persist_path:
             return
+        with self._persist_write_lock:
+            while True:
+                with self._lock:
+                    if not self._dirty:
+                        return
+                    snapshot = list(self._persisted.values())
+                    generation = self._persist_generation
+                    self._dirty = False
+                self._write_snapshot(snapshot)
+                with self._lock:
+                    self._stats["persist_writes"] += 1
+                    if self._persist_generation == generation:
+                        return
+                    # Newer state landed while writing: one more write covers it.
+
+    def _write_snapshot(self, records) -> None:
         try:
             os.makedirs(os.path.dirname(os.path.abspath(self._persist_path)), exist_ok=True)
             tmp = self._persist_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(list(self._persisted.values()), f)
+                json.dump(records, f)
             os.replace(tmp, self._persist_path)
         except Exception as e:
             if not self._persist_warned:
@@ -534,7 +572,8 @@ class DeduplicatedQueue(queue.PriorityQueue):
         rec = _persist_record(item) if self._persist_path else None
         if rec is not None:
             self._persisted[task_id] = rec
-            self._save()
+            return self._save()
+        return False
 
     def _retire_locked(self, item) -> bool:
         """Drop a finished item's bookkeeping. Returns True if a saved record was removed."""
@@ -548,11 +587,15 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self._lock:
             task_id = item["path"]
             if task_id in self._queued or task_id in self._processing:
+                self._stats["rejected"] += 1
                 return False
             if _mermeow_mode() == "overflow":
                 item.setdefault("queued_at", time.time())
-            self._insert_locked(item, block, timeout)
-            return True
+            needs_save = self._insert_locked(item, block, timeout)
+            self._stats["admitted"] += 1
+        if needs_save:
+            self._flush()
+        return True
 
     def put_upload(self, item) -> TaskResult:
         """Insert an upload job, or return the result container of the equivalent active one.
@@ -574,8 +617,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 raise RuntimeError(f"upload job {task_id} is active without a tracked item")
             container = TaskResult()
             item["result_container"] = container
-            self._insert_locked(item)
-            return container
+            needs_save = self._insert_locked(item)
+        if needs_save:
+            self._flush()
+        return container
 
     def get(self, block=True, timeout=None):
         # PriorityQueue returns the tuple, we want just the item
@@ -584,12 +629,15 @@ class DeduplicatedQueue(queue.PriorityQueue):
             task_id = item["path"]
             self._queued.discard(task_id)
             self._processing.add(task_id)
+            self._stats["dequeued"] += 1
         return item
 
     def mark_done(self, item):
         with self._lock:
-            if self._retire_locked(item):
-                self._save()
+            needs_save = self._retire_locked(item) and self._save()
+            self._stats["completed"] += 1
+        if needs_save:
+            self._flush()
 
     def handoff(self, old_item, next_item) -> bool:
         """Replace a finished job with its follow-up in one persisted transition.
@@ -610,15 +658,19 @@ class DeduplicatedQueue(queue.PriorityQueue):
             removed = self._retire_locked(old_item)
             if task_id in self._queued or task_id in self._processing:
                 # A concurrent producer already owns the key; keep its job.
-                if removed:
-                    self._save()
-                return False
-            if _mermeow_mode() == "overflow":
-                next_item.setdefault("queued_at", time.time())
-            self._insert_locked(next_item)
-            if removed and task_id not in self._persisted:
-                self._save()  # the follow-up isn't persistable; the removal still is
-            return True
+                needs_save = removed and self._save()
+                result = False
+            else:
+                if _mermeow_mode() == "overflow":
+                    next_item.setdefault("queued_at", time.time())
+                needs_save = self._insert_locked(next_item)
+                if removed and task_id not in self._persisted:
+                    needs_save = self._save()  # the follow-up isn't persistable; the removal still is
+                self._stats["handoffs"] += 1
+                result = True
+        if needs_save:
+            self._flush()
+        return result
 
     def get_active_item(self, task_id):
         """The queued or processing job for task_id, or None (read-only introspection)."""
@@ -651,7 +703,9 @@ class DeduplicatedQueue(queue.PriorityQueue):
                     continue
                 del self._persisted[task_id]
             self._replaying = False
-            self._save()
+            needs_save = self._save()
+        if needs_save:
+            self._flush()
 
     def is_idle(self):
         # unfinished_tasks only drops at task_done(), so it also covers a job that get() has
@@ -672,6 +726,18 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self._lock:
             return list(self._processing)
 
+    def queued_count(self):
+        with self._lock:
+            return len(self._queued)
+
+    def processing_count(self):
+        with self._lock:
+            return len(self._processing)
+
+    def stats(self):
+        with self._lock:
+            return dict(self._stats)
+
 # Start queue
 task_queue = DeduplicatedQueue(persist_path=queue_file)
 
@@ -691,8 +757,8 @@ def transcription_worker():
             display_name = os.path.basename(path) if ("/" in str(path) or "\\" in str(path)) else path
             
             # Status for START log
-            proc_count = len(task_queue.get_processing_tasks())
-            queue_count = len(task_queue.get_queued_tasks())
+            proc_count = task_queue.processing_count()
+            queue_count = task_queue.queued_count()
             logging.info(f"WORKER START :[{task_type.upper():<10}] {display_name:^40} | Jobs: {proc_count} processing, {queue_count} queued")
             
             start_time = time.time()
@@ -729,7 +795,7 @@ def transcription_worker():
             # Status for FINISH log
             elapsed = time.time() - start_time
             m, s = divmod(int(elapsed), 60)
-            remaining_queued = len(task_queue.get_queued_tasks())
+            remaining_queued = task_queue.queued_count()
             logging.info(f"WORKER FINISH: [{task_type.upper():<10}] {display_name:^40} in {m}m {s}s | Remaining: {remaining_queued} queued")
 
         except queue.Empty:
@@ -837,8 +903,8 @@ class ProgressHandler:
                 speed = seek / elapsed if elapsed > 0 else 0
                 eta = (total - seek) / speed if speed > 0 else 0
 
-                proc = len(task_queue.get_processing_tasks())
-                queued = len(task_queue.get_queued_tasks())
+                proc = task_queue.processing_count()
+                queued = task_queue.queued_count()
 
                 clean_name = (self.filename[:37] + '..') if len(self.filename) > 40 else self.filename
 
@@ -1403,10 +1469,12 @@ def webui():
 
 @app.get("/status")
 def status():
+    queue_stats = task_queue.stats()
     if transcribe_backend == 'whispercpp':
-        return {"version": f"Subgen {subgen_version}, whisper.cpp ({docker_status})"}
+        return {"version": f"Subgen {subgen_version}, whisper.cpp ({docker_status})", "queue": queue_stats}
     import faster_whisper
-    return {"version": f"Subgen {subgen_version}, faster-whisper {faster_whisper.__version__} ({docker_status})"}
+    return {"version": f"Subgen {subgen_version}, faster-whisper {faster_whisper.__version__} ({docker_status})",
+            "queue": queue_stats}
 
 @app.post("/tautulli")
 def receive_tautulli_webhook(
