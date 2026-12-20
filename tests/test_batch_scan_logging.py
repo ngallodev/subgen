@@ -87,3 +87,20 @@ def test_single_file_is_queued_without_an_error(tmp_path, caplog):
     assert summary["files_found"] == 1 and summary["queued"] == 1
     assert queue.call_count == 1
     assert "PUID/PGID" not in caplog.text
+
+
+def test_nothing_queued_warns_and_says_so(tmp_path, caplog):
+    """#353: a scan that found media but queued nothing must say so, not look silent."""
+    (tmp_path / "a.mkv").touch()
+    with patch.object(subgen, "gen_subtitles_queue", return_value=False), caplog.at_level(logging.INFO):
+        summary = transcribe_existing(str(tmp_path))
+    assert summary["files_found"] == 1 and summary["queued"] == 0
+    assert "No files were queued" in summary["message"]
+    assert "none were queued" in caplog.text
+
+
+def test_queued_message_reports_the_count(tmp_path):
+    (tmp_path / "a.mkv").touch()
+    with patch.object(subgen, "gen_subtitles_queue", return_value=True):
+        summary = transcribe_existing(str(tmp_path))
+    assert summary["message"] == "1 of 1 files queued."
