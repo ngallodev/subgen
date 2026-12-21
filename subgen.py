@@ -479,7 +479,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
                        "handoffs": 0, "persist_writes": 0, "persist_failures": 0}
         # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
         # that arrives first (watcher, HTTP request) rewrites the file with them still in it.
-        self._saved = self._read_saved()
+        # Older snapshots may hold tokens or scheduling state; drop them here so a replayed job
+        # compares equal to its saved record and the next write removes them from disk.
+        drop = _SECRET_JOB_FIELDS | _INTERNAL_JOB_FIELDS
+        self._saved = [{k: v for k, v in r.items() if k not in drop} for r in self._read_saved()]
         self._persisted = {r["path"]: dict(r) for r in self._saved}
 
     def _read_saved(self) -> list:

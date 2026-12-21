@@ -261,6 +261,25 @@ class TestPersistence:
         assert q.stats()["persist_writes"] == 1
         assert json.loads(f.read_text()) == saved
 
+    def test_replaying_legacy_snapshot_with_tokens_does_not_rewrite_per_job(self, tmp_path):
+        f = tmp_path / "queue.json"
+        legacy = [{"path": f"/tv/{n}.mkv", "type": "transcribe", "plex_item_id": str(n),
+                   "plex_server": "srv", "plex_token": "secret", "jellyfin_token": "secret2",
+                   "_arrival": 12.5} for n in range(10)]
+        f.write_text(json.dumps(legacy))
+        q = DeduplicatedQueue(persist_path=str(f))
+        saved = q.take_saved()
+        assert len(saved) == 10
+        assert not any("plex_token" in r or "jellyfin_token" in r or "_arrival" in r for r in saved)
+        for rec in saved:
+            assert q.put(dict(rec)) is True
+        assert q.stats()["persist_writes"] == 0, "replay must not rewrite the file for each job"
+        q.finish_restore()
+        assert q.stats()["persist_writes"] == 1
+        on_disk = f.read_text()
+        assert "secret" not in on_disk and "_arrival" not in on_disk
+        assert [r["plex_item_id"] for r in json.loads(on_disk)] == [str(n) for n in range(10)]
+
     def test_finish_restore_after_replay_admission_keeps_only_live_jobs(self, tmp_path):
         f = tmp_path / "queue.json"
         f.write_text(json.dumps([{"path": "/tv/old.mkv", "type": "transcribe"}]))
