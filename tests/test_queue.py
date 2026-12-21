@@ -641,3 +641,29 @@ class TestWorkerRefresh:
             worker.join(5)
         assert generated == []
         assert refreshed == [("7", "srv", "tok")]
+
+
+def test_stop_workers_returns_when_the_final_save_blocks(tmp_path, monkeypatch):
+    f = tmp_path / "queue.json"
+    q = DeduplicatedQueue(persist_path=str(f))
+    monkeypatch.setattr(subgen, "task_queue", q)
+    release = threading.Event()
+    real_write = q._write_snapshot
+
+    def slow_write(records):
+        release.wait(10)
+        return real_write(records)
+
+    monkeypatch.setattr(q, "_write_snapshot", slow_write)
+    # The put() writes synchronously, so this thread holds the snapshot writer lock while blocked.
+    writer = threading.Thread(target=q.put, args=(_task("/tv/a.mkv"),), daemon=True)
+    writer.start()
+    time.sleep(0.1)
+    started = time.monotonic()
+    try:
+        assert subgen._stop_workers(drain_seconds=0, flush_seconds=0.2) is False
+        assert time.monotonic() - started < 1
+    finally:
+        release.set()
+        writer.join(5)
+    assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]

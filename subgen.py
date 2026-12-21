@@ -905,12 +905,33 @@ def _ensure_workers():
             _worker_threads.append(t)
 
 
-def _stop_workers(drain_seconds: float = 1.0) -> bool:
+def _flush_queue_bounded(flush_seconds: float) -> bool:
+    """Write the queue snapshot, waiting at most flush_seconds for it.
+
+    The write runs in a daemon thread: on slow storage it can block on the snapshot
+    writer lock, and it then finishes in the background instead of holding up shutdown.
+    Returns True only when a write completed and landed.
+    """
+    result = []
+    writer = threading.Thread(target=lambda: result.append(task_queue.flush()), daemon=True,
+                              name="queue-flush")
+    writer.start()
+    writer.join(flush_seconds)
+    if writer.is_alive():
+        logging.warning("The queue save is still in progress at shutdown; the last admitted jobs may not survive a restart")
+        return False
+    saved = bool(result and result[0])
+    if not saved:
+        logging.warning("Could not save the queue during shutdown; the last admitted jobs may not survive a restart")
+    return saved
+
+
+def _stop_workers(drain_seconds: float = 1.0, flush_seconds: float = 5.0) -> bool:
     """Stop taking new jobs, give in-flight ones a bounded drain, then flush the queue.
 
     A job still running after the drain stays saved from its put(), so the next
-    start restores it; daemon threads do not hold up process exit. Returns whether
-    the final snapshot was written.
+    start restores it; daemon threads do not hold up process exit. The final flush
+    waits at most flush_seconds. Returns whether the final snapshot was written.
     """
     _worker_stop.set()
     with _worker_lock:
@@ -918,10 +939,7 @@ def _stop_workers(drain_seconds: float = 1.0) -> bool:
     deadline = time.monotonic() + drain_seconds
     for t in threads:
         t.join(max(0.0, deadline - time.monotonic()))
-    saved = task_queue.flush()
-    if not saved:
-        logging.warning("Could not save the queue during shutdown; the last admitted jobs may not survive a restart")
-    return saved
+    return _flush_queue_bounded(flush_seconds)
 
 
 # Create worker threads
