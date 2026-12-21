@@ -327,6 +327,7 @@ async def lifespan(app: FastAPI):
         _stop_workers()
         stop_watching()
         stop_whisper_servers()
+        logging.info("Subgen shutdown steps finished.")
 
 app = FastAPI(lifespan=lifespan)
 
@@ -661,9 +662,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
     def put(self, item, block=True, timeout=None):
         """Queue a file job. True means accepted in memory and not a duplicate of an active job.
 
-        The job is durable once a snapshot write succeeds (with save_delay, within about that many seconds). A failed write logs a warning,
-        counts in persist_failures, and is retried by the next put or mark_done. There is
-        no save at shutdown; a restart resumes from the last successful snapshot.
+        The job is durable once a snapshot write succeeds: right away with save_delay=0,
+        otherwise within about save_delay seconds. A failed write logs a warning, counts in
+        persist_failures, and is retried (by the writer, or with save_delay=0 by the next
+        put or mark_done). Shutdown only asks the writer to save soon and never waits for
+        it; a restart resumes from the last successful snapshot.
         """
         with self._lock:
             task_id = item["path"]
@@ -4704,10 +4707,12 @@ def get_jellyfin_admin(users):
     raise Exception("Unable to find administrator user in Jellyfin")
 
 def has_audio(file_path):
-    if not is_valid_path(file_path):
+    # Extension first: it costs nothing, while is_valid_path stats the file, which on a network
+    # share is a round trip for every sidecar, image and .nfo in a scanned folder.
+    if not (has_video_extension(file_path) or has_audio_extension(file_path)):
         return False
 
-    if not (has_video_extension(file_path) or has_audio_extension(file_path)):
+    if not is_valid_path(file_path):
         return False
 
     facts = probe_cache.get_facts(file_path, ffmpeg.probe)
