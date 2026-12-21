@@ -698,3 +698,64 @@ def test_stop_workers_returns_while_a_snapshot_write_blocks(tmp_path, monkeypatc
         release.set()
         writer.join(5)
     assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]
+
+
+def _wait_for(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+class TestDelayedSave:
+    def test_burst_of_puts_coalesces_into_few_writes(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f), save_delay=0.2)
+        paths = [f"/tv/{i:04d}.mkv" for i in range(2000)]
+        started = time.monotonic()
+        for p in paths:
+            assert q.put(_task(p)) is True
+        assert time.monotonic() - started < 3
+        assert q.stats()["persist_writes"] < 50
+        time.sleep(0.5)
+        assert [r["path"] for r in json.loads(f.read_text())] == paths
+        assert q.stats()["persist_writes"] < 50
+
+    def test_mark_done_of_everything_empties_the_snapshot(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f), save_delay=0.2)
+        for i in range(20):
+            q.put(_task(f"/tv/{i}.mkv"))
+        assert _wait_for(lambda: f.exists() and len(json.loads(f.read_text())) == 20)
+        for _ in range(20):
+            item = q.get()
+            q.task_done()
+            q.mark_done(item)
+        assert _wait_for(lambda: json.loads(f.read_text()) == [])
+
+    def test_save_soon_skips_the_delay(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f), save_delay=5.0)
+        q.put(_task("/tv/a.mkv"))  # first write happens right away, then the delay applies
+        assert _wait_for(lambda: f.exists())
+        q.put(_task("/tv/b.mkv"))
+        time.sleep(0.2)
+        assert len(json.loads(f.read_text())) == 1  # still waiting out the delay
+        started = time.monotonic()
+        q.save_soon()
+        assert time.monotonic() - started < 0.2  # doesn't wait for the write
+        assert _wait_for(lambda: len(json.loads(f.read_text())) == 2, timeout=1.0)
+
+    def test_failed_write_is_retried_by_the_writer(self, tmp_path):
+        blocker = tmp_path / "blocked"
+        blocker.write_text("a regular file, so the queue directory can't be created")
+        f = blocker / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f), save_delay=0.2)
+        assert q.put(_task("/tv/a.mkv")) is True
+        assert _wait_for(lambda: q.stats()["persist_failures"] >= 1)
+        blocker.unlink()
+        blocker.mkdir()
+        assert _wait_for(lambda: f.exists(), timeout=2.0)  # no further put needed
+        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]

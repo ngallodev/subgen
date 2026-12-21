@@ -323,6 +323,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         startup_stop.set()  # the restore/scan stops admitting while the watcher tears down
+        task_queue.save_soon()  # wake the writer now; the worker drain below gives the write time to land
         _stop_workers()
         stop_watching()
         stop_whisper_servers()
@@ -457,8 +458,12 @@ class DeduplicatedQueue(queue.PriorityQueue):
     """Queue that prevents duplicates, handles priority, and tracks status.
 
     With persist_path, file-based jobs (queued or in progress) are written to that JSON file so
-    restore_queue() can queue them again after a restart."""
-    def __init__(self, persist_path: str = None, aging_seconds: float = None):
+    restore_queue() can queue them again after a restart.
+
+    save_delay=0 writes the snapshot synchronously after every change. With save_delay > 0 a
+    single background thread writes it at most once per save_delay seconds, so a burst of
+    changes costs one write; a crash can then lose the changes of the last save_delay seconds."""
+    def __init__(self, persist_path: str = None, aging_seconds: float = None, save_delay: float = 0.0):
         super().__init__()
         self._queued = set()     # Tracks task IDs waiting in queue
         self._processing = set() # Tracks task IDs currently being handled
@@ -472,6 +477,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._dirty = False
         self._persist_generation = 0
         self._persist_write_lock = Lock()  # one writer at a time, outside _lock
+        self._save_delay = max(0.0, save_delay)
+        self._writer = None                # background writer thread, started on first need
+        self._writer_start_lock = Lock()
+        self._writer_wake = threading.Event()  # snapshot is dirty
+        self._writer_now = threading.Event()   # skip the remaining delay
         # Job counters: admitted counts every job inserted (file put, new upload, handoff follow-up);
         # completed counts every job retired (mark_done, and the first stage of a handoff); joined
         # counts upload requests that joined an active job. admitted - completed == queued + processing.
@@ -518,7 +528,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
         knows a write covers its own generation, so the durability guarantee
         (survive a process stop) holds on return. A failed write keeps the snapshot
         dirty for the next snapshot-changing put/mark_done instead of pretending it
-        landed; there is no save at shutdown, so recovery comes from the last
+        landed; there is no blocking save at shutdown, so recovery comes from the last
         successful snapshot.
         """
         if not self._persist_path:
@@ -540,6 +550,44 @@ class DeduplicatedQueue(queue.PriorityQueue):
                     if self._persist_generation == generation:
                         return True
                     # Newer state landed while writing: one more write covers it.
+
+    def _persist(self) -> None:
+        """Called outside _lock after _save() returned True: write now, or leave it to the writer."""
+        if self._save_delay <= 0:
+            self._flush()
+            return
+        self._writer_wake.set()
+        self._ensure_writer()
+
+    def _ensure_writer(self) -> None:
+        if self._writer is not None:
+            return
+        with self._writer_start_lock:
+            if self._writer is None:
+                self._writer = threading.Thread(target=self._writer_loop, daemon=True, name="queue-writer")
+                self._writer.start()
+
+    def save_soon(self) -> None:
+        """Ask the writer to write a pending change now, skipping the delay. Never blocks."""
+        if self._save_delay <= 0 or not self._persist_path:
+            return
+        self._writer_now.set()
+        self._writer_wake.set()
+        self._ensure_writer()
+
+    def _writer_loop(self) -> None:
+        last_start = float("-inf")
+        while True:
+            self._writer_wake.wait()
+            self._writer_wake.clear()
+            # Let a burst coalesce: write at most once per save_delay, unless save_soon() cuts it short.
+            wait = last_start + self._save_delay - time.monotonic()
+            if wait > 0:
+                self._writer_now.wait(wait)
+            self._writer_now.clear()
+            last_start = time.monotonic()
+            if not self._flush():
+                self._writer_wake.set()  # still dirty: retry after the delay, not in a hot loop
 
     def _write_snapshot(self, records) -> bool:
         try:
@@ -613,7 +661,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
     def put(self, item, block=True, timeout=None):
         """Queue a file job. True means accepted in memory and not a duplicate of an active job.
 
-        The job is durable once a snapshot write succeeds. A failed write logs a warning,
+        The job is durable once a snapshot write succeeds (with save_delay, within about that many seconds). A failed write logs a warning,
         counts in persist_failures, and is retried by the next put or mark_done. There is
         no save at shutdown; a restart resumes from the last successful snapshot.
         """
@@ -624,7 +672,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 return False
             needs_save = self._insert_locked(item, block, timeout)
         if needs_save:
-            self._flush()
+            self._persist()
         return True
 
     def put_upload(self, item) -> TaskResult:
@@ -653,7 +701,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
             item["result_container"] = container
             needs_save = self._insert_locked(item)
         if needs_save:
-            self._flush()
+            self._persist()
         return container
 
     def get(self, block=True, timeout=None, stop=None):
@@ -706,7 +754,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
             needs_save = self._retire_locked(item) and self._save()
             self._stats["completed"] += 1
         if needs_save:
-            self._flush()
+            self._persist()
 
     def handoff(self, old_item, next_item) -> bool:
         """Replace a finished job with its follow-up in one persisted transition.
@@ -738,7 +786,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 self._stats["handoffs"] += 1
                 result = True
         if needs_save:
-            self._flush()
+            self._persist()
         return result
 
     def get_active_item(self, task_id):
@@ -773,7 +821,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 del self._persisted[task_id]
             needs_save = self._save()
         if needs_save:
-            self._flush()
+            self._persist()
 
     def is_idle(self):
         # unfinished_tasks is raised by put() and lowered by task_done(), all under the queue
@@ -808,8 +856,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self._lock:
             return dict(self._stats)
 
-# Start queue
-task_queue = DeduplicatedQueue(persist_path=queue_file)
+# Start queue. Snapshot writes are coalesced to about one per second so a scan that queues
+# thousands of files doesn't rewrite the whole file for each one.
+_QUEUE_SAVE_DELAY_SECONDS = 1.0
+task_queue = DeduplicatedQueue(persist_path=queue_file, save_delay=_QUEUE_SAVE_DELAY_SECONDS)
 
 # ============================================================================
 # TRANSCRIPTION WORKER
