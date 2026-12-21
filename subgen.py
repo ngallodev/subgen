@@ -68,7 +68,6 @@ import wave
 import xml.etree.ElementTree as ET
 import zlib
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -5360,12 +5359,57 @@ def _walk_unskipped(path, onerror):
             continue
         yield root, files
 
+class _ProbePrefetchPool:
+    """A few daemon threads that run speculative probes for one scan.
+
+    Not a ThreadPoolExecutor: Python joins those workers at interpreter exit, so one probe stuck
+    on an unresponsive share could hold up shutdown. shutdown() drops probes not yet started and
+    waits at most _SHUTDOWN_WAIT_SECONDS for running ones; a stuck probe is left to the process.
+    """
+    _SHUTDOWN_WAIT_SECONDS = 1.0
+
+    def __init__(self, workers):
+        self._jobs = queue.Queue()
+        self._threads = [threading.Thread(target=self._run, name=f"probe-prefetch-{i}", daemon=True)
+                         for i in range(workers)]
+        for thread in self._threads:
+            thread.start()
+
+    def _run(self):
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            fn, args, kwargs = job
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                # The decision loop probes the file again and reports the failure there.
+                pass
+
+    def submit(self, fn, *args, **kwargs):
+        self._jobs.put((fn, args, kwargs))
+
+    def shutdown(self):
+        while True:
+            try:
+                self._jobs.get_nowait()
+            except queue.Empty:
+                break
+        for _ in self._threads:
+            self._jobs.put(None)
+        deadline = time.monotonic() + self._SHUTDOWN_WAIT_SECONDS
+        for thread in self._threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in self._threads):
+            logging.debug("A prefetch probe is still running; it exits with the process")
+
 def _walk_with_prefetch(path, onerror, workers):
     """Yields (root, files) like _walk_unskipped and, with workers > 1, probes files ahead.
 
-    Probes for up to workers * _PROBE_LOOKAHEAD_PER_WORKER media files are submitted to a thread
-    pool before the consumer reaches them, so the cache is warm when the decision loop does. A
-    failed probe is simply not cached and the decision loop re-probes it.
+    Probes for up to workers * _PROBE_LOOKAHEAD_PER_WORKER media files are submitted to
+    _ProbePrefetchPool before the consumer reaches them, so the cache is warm when the decision
+    loop does. A failed probe is simply not cached and the decision loop re-probes it.
     """
     walker = _walk_unskipped(path, onerror)
     if workers <= 1:
@@ -5375,7 +5419,7 @@ def _walk_with_prefetch(path, onerror, workers):
     window = workers * _PROBE_LOOKAHEAD_PER_WORKER
     pending = deque()  # (root, files, probes submitted) for directories walked but not yet yielded
     ahead = 0          # probes submitted for the directories in `pending`
-    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="probe-prefetch")
+    pool = _ProbePrefetchPool(workers)
     try:
         while True:
             # The len(pending) bound stops directories without media from being walked unboundedly.
@@ -5402,7 +5446,7 @@ def _walk_with_prefetch(path, onerror, workers):
             ahead -= submitted
             yield root, files
     finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+        pool.shutdown()
 
 def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
     # The directory listing cache is only valid for the duration of one scan.
