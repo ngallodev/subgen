@@ -667,3 +667,24 @@ def test_stop_workers_returns_when_the_final_save_blocks(tmp_path, monkeypatch):
         release.set()
         writer.join(5)
     assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]
+
+
+def test_shutdown_stays_bounded_while_a_producer_is_stuck(tmp_path, monkeypatch):
+    f = tmp_path / "queue.json"
+    q = DeduplicatedQueue(persist_path=str(f))
+    monkeypatch.setattr(subgen, "task_queue", q)
+    monkeypatch.setattr(subgen, "_PRODUCER_WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(subgen, "_PRODUCER_GRACE_SECONDS", 0.1)
+    q.put(_task("/tv/a.mkv"))
+    release = threading.Event()
+    stuck = threading.Thread(target=release.wait, args=(10,), daemon=True, name="stuck-producer")
+    stuck.start()
+    started = time.monotonic()
+    try:
+        assert subgen._finish_admissions_then_save([stuck]) is True
+        assert time.monotonic() - started < 2
+        assert stuck.is_alive(), "a producer that is still admitting is not interrupted"
+    finally:
+        release.set()
+        stuck.join(5)
+    assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]

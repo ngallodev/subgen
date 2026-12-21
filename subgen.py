@@ -322,13 +322,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        stop_watching()       # no new admissions
-        # Stop the restore/scan before the final flush, so it cannot admit after it.
-        startup_stop.set()
-        startup.join(timeout=1)
-        if startup.is_alive():
-            logging.warning("Startup restore/scan is still running at shutdown; it exits with the process")
-        _stop_workers()       # bounded drain, then flush the queue
+        admitters = stop_watching()  # no new admissions; the admit threads still probing are returned
+        startup_stop.set()           # the restore/scan stops admitting too
+        _finish_admissions_then_save([startup, *admitters])
         stop_whisper_servers()
 
 app = FastAPI(lifespan=lifespan)
@@ -923,6 +919,36 @@ def _flush_queue_bounded(flush_seconds: float) -> bool:
     saved = bool(result and result[0])
     if not saved:
         logging.warning("Could not save the queue during shutdown; the last admitted jobs may not survive a restart")
+    return saved
+
+
+# Shutdown waits: producers (startup scan, admit threads) get this long to finish their current
+# admission. A probe on a stalled share can take much longer, so a producer may still be
+# running after it. Its put() saves its own job before returning, so the window is only one
+# admission in flight at exit.
+_PRODUCER_WAIT_SECONDS = 1.0
+_PRODUCER_GRACE_SECONDS = 0.5
+
+
+def _finish_admissions_then_save(producers) -> bool:
+    """Stop the producers, then save the queue, all with bounded waits.
+
+    Order matters: a producer that admits after the final save loses nothing only if its
+    put() saved it, so the final save must come after the producers stopped. Producers
+    still running after their wait get one more save after a short grace period. Returns
+    whether the last save landed.
+    """
+    deadline = time.monotonic() + _PRODUCER_WAIT_SECONDS
+    for t in producers:
+        t.join(max(0.0, deadline - time.monotonic()))
+    # `is True`, not truthiness: a mocked thread in tests must not count as alive.
+    busy = [t for t in producers if t.is_alive() is True]
+    if busy:
+        logging.warning("A startup scan or file admission is still running at shutdown; it exits with the process")
+    saved = _stop_workers()  # bounded drain, then the final save
+    if busy:
+        time.sleep(_PRODUCER_GRACE_SECONDS)
+        saved = _flush_queue_bounded(5.0)
     return saved
 
 
@@ -5408,7 +5434,10 @@ def _watch_folders(paths):
 
 
 def stop_watching():
-    """Stop the process-wide observers and prevent them from restarting."""
+    """Stop the process-wide observers and prevent them from restarting.
+
+    Returns the admit threads it stopped. They may still be probing a file when this returns.
+    """
     global _observer, _event_observer, _watcher_stopped, _settle_worker, _admit_jobs, _admit_threads
     global _inotify_folders
     with _watcher_lock:
@@ -5449,6 +5478,7 @@ def stop_watching():
         with _settling_lock:
             _admitting.clear()
             _settling.clear()
+    return admit_threads
 
 
 def _probe_workers() -> int:
