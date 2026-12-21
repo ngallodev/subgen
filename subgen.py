@@ -322,9 +322,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        admitters = stop_watching()  # no new admissions; the admit threads still probing are returned
-        startup_stop.set()           # the restore/scan stops admitting too
-        _finish_admissions_then_save([startup, *admitters])
+        startup_stop.set()  # the restore/scan stops admitting while the watcher tears down
+        _stop_workers()
+        stop_watching()
         stop_whisper_servers()
 
 app = FastAPI(lifespan=lifespan)
@@ -514,7 +514,9 @@ class DeduplicatedQueue(queue.PriorityQueue):
         Returns True when the newest snapshot is on disk. A caller that gets True
         knows a write covers its own generation, so the durability guarantee
         (survive a process stop) holds on return. A failed write keeps the snapshot
-        dirty for the next put/mark_done/flush instead of pretending it landed.
+        dirty for the next snapshot-changing put/mark_done instead of pretending it
+        landed; there is no save at shutdown, so recovery comes from the last
+        successful snapshot.
         """
         if not self._persist_path:
             return True
@@ -535,10 +537,6 @@ class DeduplicatedQueue(queue.PriorityQueue):
                     if self._persist_generation == generation:
                         return True
                     # Newer state landed while writing: one more write covers it.
-
-    def flush(self) -> bool:
-        """Write any pending snapshot now (shutdown path). True when the newest snapshot is on disk."""
-        return self._flush()
 
     def _write_snapshot(self, records) -> bool:
         try:
@@ -612,7 +610,8 @@ class DeduplicatedQueue(queue.PriorityQueue):
         """Queue a file job. True means accepted in memory and not a duplicate of an active job.
 
         The job is durable once a snapshot write succeeds. A failed write logs a warning,
-        counts in persist_failures, and is retried by the next put, mark_done or flush.
+        counts in persist_failures, and is retried by the next put or mark_done. There is
+        no save at shutdown; a restart resumes from the last successful snapshot.
         """
         with self._lock:
             task_id = item["path"]
@@ -905,64 +904,12 @@ def _ensure_workers():
             _worker_threads.append(t)
 
 
-def _flush_queue_bounded(flush_seconds: float) -> bool:
-    """Write the queue snapshot, waiting at most flush_seconds for it.
+def _stop_workers(drain_seconds: float = 1.0) -> None:
+    """Stop taking new jobs and give in-flight ones a bounded drain.
 
-    The write runs in a daemon thread: on slow storage it can block on the snapshot
-    writer lock, and it then finishes in the background instead of holding up shutdown.
-    Returns True only when a write completed and landed.
-    """
-    result = []
-    writer = threading.Thread(target=lambda: result.append(task_queue.flush()), daemon=True,
-                              name="queue-flush")
-    writer.start()
-    writer.join(flush_seconds)
-    if writer.is_alive():
-        logging.warning("The queue save is still in progress at shutdown; the last admitted jobs may not survive a restart")
-        return False
-    saved = bool(result and result[0])
-    if not saved:
-        logging.warning("Could not save the queue during shutdown; the last admitted jobs may not survive a restart")
-    return saved
-
-
-# Shutdown waits: producers (startup scan, admit threads) get this long to finish their current
-# admission. A probe on a stalled share can take much longer, so a producer may still be
-# running after it. Its put() saves its own job before returning, so the window is only one
-# admission in flight at exit.
-_PRODUCER_WAIT_SECONDS = 1.0
-_PRODUCER_GRACE_SECONDS = 0.5
-_PRODUCER_FLUSH_SECONDS = 2.0  # keeps the worst case (1 + 1 + 5 + 0.5 + 2 s) under Docker's 10 s stop timeout
-
-
-def _finish_admissions_then_save(producers) -> bool:
-    """Stop the producers, then save the queue, all with bounded waits.
-
-    Order matters: a producer that admits after the final save loses nothing only if its
-    put() saved it, so the final save must come after the producers stopped. Producers
-    still running after their wait get one more save after a short grace period. Returns
-    whether the last save landed.
-    """
-    deadline = time.monotonic() + _PRODUCER_WAIT_SECONDS
-    for t in producers:
-        t.join(max(0.0, deadline - time.monotonic()))
-    # `is True`, not truthiness: a mocked thread in tests must not count as alive.
-    busy = [t for t in producers if t.is_alive() is True]
-    if busy:
-        logging.warning("A startup scan or file admission is still running at shutdown; it exits with the process")
-    saved = _stop_workers()  # bounded drain, then the final save
-    if busy:
-        time.sleep(_PRODUCER_GRACE_SECONDS)
-        saved = _flush_queue_bounded(_PRODUCER_FLUSH_SECONDS)
-    return saved
-
-
-def _stop_workers(drain_seconds: float = 1.0, flush_seconds: float = 5.0) -> bool:
-    """Stop taking new jobs, give in-flight ones a bounded drain, then flush the queue.
-
-    A job still running after the drain stays saved from its put(), so the next
-    start restores it; daemon threads do not hold up process exit. The final flush
-    waits at most flush_seconds. Returns whether the final snapshot was written.
+    A job still running after the drain stays in the saved queue file, so the next
+    start restores it; daemon threads do not hold up process exit. Sidecars are
+    written straight to their final path, so a nearly finished job may complete.
     """
     _worker_stop.set()
     with _worker_lock:
@@ -970,7 +917,6 @@ def _stop_workers(drain_seconds: float = 1.0, flush_seconds: float = 5.0) -> boo
     deadline = time.monotonic() + drain_seconds
     for t in threads:
         t.join(max(0.0, deadline - time.monotonic()))
-    return _flush_queue_bounded(flush_seconds)
 
 
 # Create worker threads
@@ -5441,7 +5387,7 @@ def _watch_folders(paths):
 def stop_watching():
     """Stop the process-wide observers and prevent them from restarting.
 
-    Returns the admit threads it stopped. They may still be probing a file when this returns.
+    Admit threads are told to exit; one still probing a file may outlive this call.
     """
     global _observer, _event_observer, _watcher_stopped, _settle_worker, _admit_jobs, _admit_threads
     global _inotify_folders
@@ -5483,7 +5429,6 @@ def stop_watching():
         with _settling_lock:
             _admitting.clear()
             _settling.clear()
-    return admit_threads
 
 
 def _probe_workers() -> int:

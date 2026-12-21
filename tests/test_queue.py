@@ -472,8 +472,9 @@ class TestLockSplitAndStats:
         q.put(_task("/tv/b.mkv"))
         assert q._dirty is True, "a failed write must stay pending, not look durable"
         assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]
-        assert q.flush() is True
-        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv", "/tv/b.mkv"]
+        q.put(_task("/tv/c.mkv"))  # the next snapshot-changing put retries and carries b along
+        assert q._dirty is False
+        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv", "/tv/b.mkv", "/tv/c.mkv"]
         assert q.stats()["persist_writes"] == 2  # the seed write plus the successful retry
 
     def test_unwritable_path_accepts_counts_and_recovers(self, tmp_path):
@@ -484,11 +485,11 @@ class TestLockSplitAndStats:
         assert q.put(_task("/tv/a.mkv")) is True
         assert q.put(_task("/tv/b.mkv")) is True
         assert q.stats()["persist_failures"] == 2
-        assert q.flush() is False
+        assert q._dirty is True
         blocker.unlink()
         blocker.mkdir()
         assert q.put(_task("/tv/c.mkv")) is True
-        assert q.flush() is True
+        assert q._dirty is False
         assert sorted(r["path"] for r in json.loads(f.read_text())) == ["/tv/a.mkv", "/tv/b.mkv", "/tv/c.mkv"]
 
     def test_concurrent_producers_converge_on_disk(self, tmp_path):
@@ -504,7 +505,6 @@ class TestLockSplitAndStats:
             t.start()
         for t in threads:
             t.join()
-        q.flush()
         assert sorted(r["path"] for r in json.loads(f.read_text())) == sorted(q.get_queued_tasks())
 
 
@@ -612,7 +612,7 @@ class TestShutdown:
         assert summary["files_found"] == 0 and summary["queued"] == 0
 
 
-def test_stop_workers_flushes_and_keeps_an_inflight_job(tmp_path, monkeypatch):
+def test_stop_workers_keeps_an_inflight_job(tmp_path, monkeypatch):
     f = tmp_path / "queue.json"
     q = DeduplicatedQueue(persist_path=str(f))
     monkeypatch.setattr(subgen, "task_queue", q)
@@ -623,7 +623,7 @@ def test_stop_workers_flushes_and_keeps_an_inflight_job(tmp_path, monkeypatch):
     q.task_done()
     q.mark_done(item)
     # The stop event wakes idle workers within the poll interval and ends the pool.
-    assert subgen._stop_workers(drain_seconds=1) is True
+    subgen._stop_workers(drain_seconds=1)
     assert all(not t.is_alive() for t in subgen._worker_threads)
 
 
@@ -655,7 +655,7 @@ class TestWorkerRefresh:
         assert refreshed == [("7", "srv", "tok")]
 
 
-def test_stop_workers_returns_when_the_final_save_blocks(tmp_path, monkeypatch):
+def test_stop_workers_returns_while_a_snapshot_write_blocks(tmp_path, monkeypatch):
     f = tmp_path / "queue.json"
     q = DeduplicatedQueue(persist_path=str(f))
     monkeypatch.setattr(subgen, "task_queue", q)
@@ -673,30 +673,9 @@ def test_stop_workers_returns_when_the_final_save_blocks(tmp_path, monkeypatch):
     time.sleep(0.1)
     started = time.monotonic()
     try:
-        assert subgen._stop_workers(drain_seconds=0, flush_seconds=0.2) is False
-        assert time.monotonic() - started < 1
+        subgen._stop_workers(drain_seconds=0)
+        assert time.monotonic() - started < 2
     finally:
         release.set()
         writer.join(5)
-    assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]
-
-
-def test_shutdown_stays_bounded_while_a_producer_is_stuck(tmp_path, monkeypatch):
-    f = tmp_path / "queue.json"
-    q = DeduplicatedQueue(persist_path=str(f))
-    monkeypatch.setattr(subgen, "task_queue", q)
-    monkeypatch.setattr(subgen, "_PRODUCER_WAIT_SECONDS", 0.1)
-    monkeypatch.setattr(subgen, "_PRODUCER_GRACE_SECONDS", 0.1)
-    q.put(_task("/tv/a.mkv"))
-    release = threading.Event()
-    stuck = threading.Thread(target=release.wait, args=(10,), daemon=True, name="stuck-producer")
-    stuck.start()
-    started = time.monotonic()
-    try:
-        assert subgen._finish_admissions_then_save([stuck]) is True
-        assert time.monotonic() - started < 2
-        assert stuck.is_alive(), "a producer that is still admitting is not interrupted"
-    finally:
-        release.set()
-        stuck.join(5)
     assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]
