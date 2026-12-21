@@ -237,7 +237,11 @@ detect_language_offset = int(os.getenv('DETECT_LANGUAGE_OFFSET', 90))
 model_cleanup_delay = int(os.getenv('MODEL_CLEANUP_DELAY', 30))
 asr_timeout = int(os.getenv('ASR_TIMEOUT', 18000))
 # Seconds of queue wait that offsets one priority level. 0 keeps strict priority.
-queue_aging_seconds = int(os.getenv('QUEUE_AGING_SECONDS', 0) or 0)
+try:
+    queue_aging_seconds = max(0, int(os.getenv('QUEUE_AGING_SECONDS', 0) or 0))
+except ValueError:
+    logging.warning(f"Invalid QUEUE_AGING_SECONDS={os.getenv('QUEUE_AGING_SECONDS')!r}, using 0")
+    queue_aging_seconds = 0
 webhook_url_completed = os.getenv('WEBHOOK_URL_COMPLETED', '')
 
 # Skip Configuration - with backwards compatibility
@@ -295,7 +299,7 @@ AUDIO_EXTENSIONS = (
     ".amr", ".vox", ".tak", ".spx", ".m4b", ".mka"
 )
 
-def _startup_jobs():
+def _startup_jobs(stop=None):
     if monitor and transcribe_folders:
         # Watch first, on its own thread: watchdog's baseline snapshot of a large share can take
         # minutes, and it should overlap the queue restore and the scan instead of following them.
@@ -304,24 +308,29 @@ def _startup_jobs():
         # window than before). Files reported by both are dropped by the queue's dedupe.
         threading.Thread(target=_watch_folders, args=(transcribe_folders.split("|"),), daemon=True,
                          name="watcher-start").start()
-    restore_queue()  # jobs left over from the last run go first
+    restore_queue(stop=stop)  # jobs left over from the last run go first
     if transcribe_folders:
         if skip_startup_scan:
             logging.info("SKIP_STARTUP_SCAN is enabled — skipping the startup scan of existing files.")
         else:
-            transcribe_existing(transcribe_folders)
+            transcribe_existing(transcribe_folders, stop=stop)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _ensure_workers()
-    threading.Thread(target=_startup_jobs, daemon=True).start()
+    startup_stop = threading.Event()
+    startup = threading.Thread(target=_startup_jobs, args=(startup_stop,), daemon=True, name="startup-jobs")
+    startup.start()
     threading.Thread(target=preload_whisper_server, daemon=True, name='whisper-server-preload').start()
     try:
         yield
     finally:
-        stop_watching()       # no new admissions
-        _stop_workers()       # bounded drain, then flush the queue
+        startup_stop.set()  # the restore/scan stops admitting while the watcher tears down
+        task_queue.save_soon()  # wake the writer now; the worker drain below gives the write time to land
+        _stop_workers()
+        stop_watching()
         stop_whisper_servers()
+        logging.info("Subgen shutdown steps finished.")
 
 app = FastAPI(lifespan=lifespan)
 
@@ -453,8 +462,12 @@ class DeduplicatedQueue(queue.PriorityQueue):
     """Queue that prevents duplicates, handles priority, and tracks status.
 
     With persist_path, file-based jobs (queued or in progress) are written to that JSON file so
-    restore_queue() can queue them again after a restart."""
-    def __init__(self, persist_path: str = None, aging_seconds: float = None):
+    restore_queue() can queue them again after a restart.
+
+    save_delay=0 writes the snapshot synchronously after every change. With save_delay > 0 a
+    single background thread writes it at most once per save_delay seconds, so a burst of
+    changes costs one write; a crash can then lose the changes of the last save_delay seconds."""
+    def __init__(self, persist_path: str = None, aging_seconds: float = None, save_delay: float = 0.0):
         super().__init__()
         self._queued = set()     # Tracks task IDs waiting in queue
         self._processing = set() # Tracks task IDs currently being handled
@@ -465,15 +478,25 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_path = persist_path or None
         self._persisted = {}     # path -> record, in queue order
         self._persist_warned = False
-        self._replaying = False  # replay in progress: disk keeps the old snapshot, _save is a no-op
         self._dirty = False
         self._persist_generation = 0
         self._persist_write_lock = Lock()  # one writer at a time, outside _lock
-        self._stats = {"admitted": 0, "rejected": 0, "dequeued": 0, "completed": 0,
-                       "handoffs": 0, "persist_writes": 0}
+        self._save_delay = max(0.0, save_delay)
+        self._writer = None                # background writer thread, started on first need
+        self._writer_start_lock = Lock()
+        self._writer_wake = threading.Event()  # snapshot is dirty
+        self._writer_now = threading.Event()   # skip the remaining delay
+        # Job counters: admitted counts every job inserted (file put, new upload, handoff follow-up);
+        # completed counts every job retired (mark_done, and the first stage of a handoff); joined
+        # counts upload requests that joined an active job. admitted - completed == queued + processing.
+        self._stats = {"admitted": 0, "rejected": 0, "dequeued": 0, "completed": 0, "joined": 0,
+                       "handoffs": 0, "persist_writes": 0, "persist_failures": 0}
         # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
         # that arrives first (watcher, HTTP request) rewrites the file with them still in it.
-        self._saved = self._read_saved()
+        # Older snapshots may hold tokens or scheduling state; drop them here so a replayed job
+        # compares equal to its saved record and the next write removes them from disk.
+        drop = _SECRET_JOB_FIELDS | _INTERNAL_JOB_FIELDS
+        self._saved = [{k: v for k, v in r.items() if k not in drop} for r in self._read_saved()]
         self._persisted = {r["path"]: dict(r) for r in self._saved}
 
     def _read_saved(self) -> list:
@@ -492,61 +515,108 @@ class DeduplicatedQueue(queue.PriorityQueue):
 
         Returns True when a write is needed. Keeping the JSON and filesystem work
         out of _lock means a producer only waits for the state change, not for a
-        full snapshot write.
+        full snapshot write. This also runs during replay: _persisted still holds
+        every saved record that has not been replayed yet, so each write keeps
+        them on disk and adds the jobs admitted meanwhile.
         """
-        if not self._persist_path or self._replaying:
-            # During replay the previous snapshot stays authoritative on disk: if we
-            # stop again, unreplayed records are still there. finish_restore() writes.
+        if not self._persist_path:
             return False
         self._dirty = True
         self._persist_generation += 1
         return True
 
-    def _flush(self) -> None:
+    def _flush(self) -> bool:
         """Write the newest snapshot outside _lock, coalescing concurrent callers.
 
-        A caller returns only after a write that includes its own generation, so
-        the durability guarantee (survive a process stop) still holds on return.
+        Returns True when the newest snapshot is on disk. A caller that gets True
+        knows a write covers its own generation, so the durability guarantee
+        (survive a process stop) holds on return. A failed write keeps the snapshot
+        dirty for the next snapshot-changing put/mark_done instead of pretending it
+        landed; there is no blocking save at shutdown, so recovery comes from the last
+        successful snapshot.
         """
         if not self._persist_path:
-            return
+            return True
         with self._persist_write_lock:
             while True:
                 with self._lock:
                     if not self._dirty:
-                        return
+                        return True
                     snapshot = list(self._persisted.values())
                     generation = self._persist_generation
                     self._dirty = False
-                self._write_snapshot(snapshot)
+                if not self._write_snapshot(snapshot):
+                    with self._lock:
+                        self._dirty = True
+                    return False
                 with self._lock:
                     self._stats["persist_writes"] += 1
                     if self._persist_generation == generation:
-                        return
+                        return True
                     # Newer state landed while writing: one more write covers it.
 
-    def flush(self) -> None:
-        """Write any pending snapshot now (shutdown path)."""
-        self._flush()
+    def _persist(self) -> None:
+        """Called outside _lock after _save() returned True: write now, or leave it to the writer."""
+        if self._save_delay <= 0:
+            self._flush()
+            return
+        self._writer_wake.set()
+        self._ensure_writer()
 
-    def _write_snapshot(self, records) -> None:
+    def _ensure_writer(self) -> None:
+        if self._writer is not None:
+            return
+        with self._writer_start_lock:
+            if self._writer is None:
+                self._writer = threading.Thread(target=self._writer_loop, daemon=True, name="queue-writer")
+                self._writer.start()
+
+    def save_soon(self) -> None:
+        """Ask the writer to write a pending change now, skipping the delay. Never blocks."""
+        if self._save_delay <= 0 or not self._persist_path:
+            return
+        self._writer_now.set()
+        self._writer_wake.set()
+        self._ensure_writer()
+
+    def _writer_loop(self) -> None:
+        last_start = float("-inf")
+        while True:
+            self._writer_wake.wait()
+            self._writer_wake.clear()
+            # Let a burst coalesce: write at most once per save_delay, unless save_soon() cuts it short.
+            wait = last_start + self._save_delay - time.monotonic()
+            if wait > 0:
+                self._writer_now.wait(wait)
+            self._writer_now.clear()
+            last_start = time.monotonic()
+            if not self._flush():
+                self._writer_wake.set()  # still dirty: retry after the delay, not in a hot loop
+
+    def _write_snapshot(self, records) -> bool:
         try:
             os.makedirs(os.path.dirname(os.path.abspath(self._persist_path)), exist_ok=True)
             tmp = self._persist_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(records, f)
             os.replace(tmp, self._persist_path)
+            self._persist_warned = False
+            return True
         except Exception as e:
+            with self._lock:
+                self._stats["persist_failures"] += 1
             if not self._persist_warned:
                 logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
                 self._persist_warned = True
+            return False
 
     @staticmethod
     def _priority(item):
-        # Priority: 0 (Detect), 1 (ASR), 2 (Transcribe). An explicit job priority wins.
+        # Priority: 0 (Detect), 1 (ASR), 2 (Transcribe). An explicit job priority wins,
+        # clamped to the public 0-9 range so an internal producer can't jump the heap.
         explicit = item.get("priority")
         if explicit is not None:
-            return explicit
+            return max(0, min(9, int(explicit)))
         if _mermeow_mode() == "playback" and item.get("playback"):
             return 0
         task_type = item.get("type", "transcribe")
@@ -573,10 +643,15 @@ class DeduplicatedQueue(queue.PriorityQueue):
         seq = self._seq
         self._seq += 1
         super().put((key, seq, item), block, timeout)
+        self._stats["admitted"] += 1
         self._queued.add(task_id)
         self._active_items[task_id] = item
         rec = _persist_record(item) if self._persist_path else None
         if rec is not None:
+            if self._persisted.get(task_id) == rec:
+                # Already in the snapshot as is, such as a saved job re-admitted by replay:
+                # rewriting the whole file for each replayed job would cost O(n^2) writes.
+                return False
             self._persisted[task_id] = rec
             return self._save()
         return False
@@ -590,6 +665,14 @@ class DeduplicatedQueue(queue.PriorityQueue):
         return self._persisted.pop(task_id, None) is not None
 
     def put(self, item, block=True, timeout=None):
+        """Queue a file job. True means accepted in memory and not a duplicate of an active job.
+
+        The job is durable once a snapshot write succeeds: right away with save_delay=0,
+        otherwise within about save_delay seconds. A failed write logs a warning, counts in
+        persist_failures, and is retried (by the writer, or with save_delay=0 by the next
+        put or mark_done). Shutdown only asks the writer to save soon and never waits for
+        it; a restart resumes from the last successful snapshot.
+        """
         with self._lock:
             task_id = item["path"]
             if task_id in self._queued or task_id in self._processing:
@@ -598,9 +681,8 @@ class DeduplicatedQueue(queue.PriorityQueue):
             if _mermeow_mode() == "overflow":
                 item.setdefault("queued_at", time.time())
             needs_save = self._insert_locked(item, block, timeout)
-            self._stats["admitted"] += 1
         if needs_save:
-            self._flush()
+            self._persist()
         return True
 
     def put_upload(self, item) -> TaskResult:
@@ -609,6 +691,9 @@ class DeduplicatedQueue(queue.PriorityQueue):
         Runs under one _lock hold, so join-or-start is atomic: a request can never be
         refused by dedupe and then wait on an event nobody will signal. The job owns
         the container for its whole lifetime; waiters never remove it.
+
+        Uploads carry their audio and are never saved to the snapshot: the returned
+        container means the job is queued in memory only, and it is lost on a restart.
         """
         with self._lock:
             task_id = item["path"]
@@ -618,6 +703,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 if container is None:
                     raise RuntimeError(f"active upload job {task_id} has no result container")
                 logging.debug(f"Joining active job {task_id}")
+                self._stats["joined"] += 1
                 return container
             if task_id in self._queued or task_id in self._processing:
                 raise RuntimeError(f"upload job {task_id} is active without a tracked item")
@@ -625,13 +711,48 @@ class DeduplicatedQueue(queue.PriorityQueue):
             item["result_container"] = container
             needs_save = self._insert_locked(item)
         if needs_save:
-            self._flush()
+            self._persist()
         return container
 
-    def get(self, block=True, timeout=None):
-        # PriorityQueue returns the tuple, we want just the item
-        _priority, _seq, item = super().get(block, timeout)
+    def get(self, block=True, timeout=None, stop=None):
+        """Pop the next job.
+
+        With `stop` (a threading.Event), the wait ends without taking a job once it
+        is set: workers blocked here during shutdown exit promptly and leave the
+        backlog in the heap instead of starting one more transcription. The stop check
+        runs after the dequeue, under _lock, so a job taken just as stop was set goes
+        back into the heap instead of being started.
+        """
+        if stop is None:
+            entry = super().get(block, timeout)
+        else:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while True:
+                if stop.is_set():
+                    raise queue.Empty
+                if deadline is None:
+                    remaining = _WORKER_POLL_SECONDS
+                else:
+                    remaining = min(_WORKER_POLL_SECONDS, deadline - time.monotonic())
+                    if remaining <= 0:
+                        raise queue.Empty
+                try:
+                    entry = super().get(block, remaining)
+                    break
+                except queue.Empty:
+                    if not block:
+                        raise
+        _priority, _seq, item = entry
         with self._lock:
+            if stop is not None and stop.is_set():
+                # Shutdown began while this call was waiting. Put the same entry back at
+                # its old position. Use _put under the mutex, not put(): unfinished_tasks
+                # still counts this job (only task_done() lowers it), so put() would
+                # double-count it. Notifying the not_empty condition wakes other getters.
+                with self.mutex:
+                    self._put(entry)
+                    self.not_empty.notify()
+                raise queue.Empty
             task_id = item["path"]
             self._queued.discard(task_id)
             self._processing.add(task_id)
@@ -643,7 +764,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
             needs_save = self._retire_locked(item) and self._save()
             self._stats["completed"] += 1
         if needs_save:
-            self._flush()
+            self._persist()
 
     def handoff(self, old_item, next_item) -> bool:
         """Replace a finished job with its follow-up in one persisted transition.
@@ -657,11 +778,13 @@ class DeduplicatedQueue(queue.PriorityQueue):
             raise ValueError(f"handoff path mismatch: {task_id!r} -> {next_item['path']!r}")
         # The follow-up inherits the wait of the stage it replaces, so detection
         # time counts toward the file lane instead of restarting at the back.
+        # old_item is owned by this worker, so reading it before the lock is safe.
         if "_arrival" not in next_item:
             inherited = old_item.get("_arrival")
             next_item["_arrival"] = time.monotonic() if inherited is None else inherited
         with self._lock:
             removed = self._retire_locked(old_item)
+            self._stats["completed"] += 1
             if task_id in self._queued or task_id in self._processing:
                 # A concurrent producer already owns the key; keep its job.
                 needs_save = removed and self._save()
@@ -675,7 +798,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 self._stats["handoffs"] += 1
                 result = True
         if needs_save:
-            self._flush()
+            self._persist()
         return result
 
     def get_active_item(self, task_id):
@@ -687,11 +810,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
         """Return the jobs saved by a previous run, once, for replay.
 
         The records stay on disk and in _persisted until finish_restore(), so a
-        second stop during replay cannot lose the ones not replayed yet.
+        second stop during replay cannot lose the ones not replayed yet. Jobs admitted
+        during replay are written to disk too, so a stop before finish_restore() keeps them.
         """
         with self._lock:
             saved, self._saved = self._saved, []
-            self._replaying = True
             return saved
 
     def finish_restore(self, resolved=None) -> None:
@@ -708,10 +831,9 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 if resolved is not None and task_id not in resolved:
                     continue
                 del self._persisted[task_id]
-            self._replaying = False
             needs_save = self._save()
         if needs_save:
-            self._flush()
+            self._persist()
 
     def is_idle(self):
         # unfinished_tasks only drops at task_done(), so it also covers a job that get() has
@@ -744,15 +866,19 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self._lock:
             return dict(self._stats)
 
-# Start queue
-task_queue = DeduplicatedQueue(persist_path=queue_file)
+# Start queue. Snapshot writes are coalesced to about one per second so a scan that queues
+# thousands of files doesn't rewrite the whole file for each one.
+_QUEUE_SAVE_DELAY_SECONDS = 1.0
+task_queue = DeduplicatedQueue(persist_path=queue_file, save_delay=_QUEUE_SAVE_DELAY_SECONDS)
 
 # ============================================================================
 # TRANSCRIPTION WORKER
 # ============================================================================
 
+_WORKER_POLL_SECONDS = 0.25  # how often a stopping worker re-checks the stop event while waiting
 _worker_stop = threading.Event()
 _worker_threads = []
+_worker_lock = threading.Lock()
 
 
 def transcription_worker():
@@ -761,7 +887,7 @@ def transcription_worker():
         task = None
         next_task = None
         try:
-            task = task_queue.get(block=True, timeout=1)
+            task = task_queue.get(block=True, timeout=1, stop=_worker_stop)
             task_type = task.get("type", "transcribe")
             path = task.get("path", "unknown")
             display_name = os.path.basename(path) if ("/" in str(path) or "\\" in str(path)) else path
@@ -785,23 +911,24 @@ def transcription_worker():
                     logging.info(f"Skipping {display_name}: the planned subtitle appeared while the job waited in the queue.")
                 else:
                     gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'), job=task)
-                    
-                    # --- METADATA REFRESH LOGIC ---
-                    if 'plex_item_id' in task:
-                        try:
-                            logging.info(f"Refreshing Plex Metadata for item {task['plex_item_id']}")
-                            refresh_plex_metadata(task['plex_item_id'], task['plex_server'], task['plex_token'])
-                        except Exception as e:
-                            logging.error(f"Failed to refresh Plex metadata: {e}")
-                    
-                    if 'jellyfin_item_id' in task:
-                        try:
-                            logging.info(f"Refreshing Jellyfin Metadata for item {task['jellyfin_item_id']}")
-                            refresh_jellyfin_metadata(task['jellyfin_item_id'], task['jellyfin_server'], task['jellyfin_token'])
-                        except Exception as e:
-                            logging.error(f"Failed to refresh Jellyfin metadata: {e}")
-                    # ------------------------------
-            
+
+                # --- METADATA REFRESH LOGIC ---
+                # Runs for a skipped job too: the subtitle on disk is still new to the media server.
+                if 'plex_item_id' in task:
+                    try:
+                        logging.info(f"Refreshing Plex Metadata for item {task['plex_item_id']}")
+                        refresh_plex_metadata(task['plex_item_id'], task['plex_server'], task['plex_token'])
+                    except Exception as e:
+                        logging.error(f"Failed to refresh Plex metadata: {e}")
+
+                if 'jellyfin_item_id' in task:
+                    try:
+                        logging.info(f"Refreshing Jellyfin Metadata for item {task['jellyfin_item_id']}")
+                        refresh_jellyfin_metadata(task['jellyfin_item_id'], task['jellyfin_server'], task['jellyfin_token'])
+                    except Exception as e:
+                        logging.error(f"Failed to refresh Jellyfin metadata: {e}")
+                # ------------------------------
+
             # Status for FINISH log
             elapsed = time.time() - start_time
             m, s = divmod(int(elapsed), 60)
@@ -832,25 +959,28 @@ def transcription_worker():
 def _ensure_workers():
     """Start the transcription pool if it isn't running (idempotent across lifespan cycles)."""
     _worker_stop.clear()
-    # `is True`, not truthiness: a mocked thread in tests must not count as alive.
-    _worker_threads[:] = [t for t in _worker_threads if t.is_alive() is True]
-    for _ in range(max(0, concurrent_transcriptions - len(_worker_threads))):
-        t = threading.Thread(target=transcription_worker, daemon=True, name="transcription-worker")
-        t.start()
-        _worker_threads.append(t)
+    with _worker_lock:
+        # `is True`, not truthiness: a mocked thread in tests must not count as alive.
+        _worker_threads[:] = [t for t in _worker_threads if t.is_alive() is True]
+        while len(_worker_threads) < concurrent_transcriptions:
+            t = threading.Thread(target=transcription_worker, daemon=True, name="transcription-worker")
+            t.start()
+            _worker_threads.append(t)
 
 
-def _stop_workers(drain_seconds: float = 1.0):
-    """Stop taking new jobs, give in-flight ones a bounded drain, then flush the queue.
+def _stop_workers(drain_seconds: float = 1.0) -> None:
+    """Stop taking new jobs and give in-flight ones a bounded drain.
 
-    A job still running after the drain stays saved from its put(), so the next
-    start restores it; daemon threads do not hold up process exit.
+    A job still running after the drain stays in the saved queue file, so the next
+    start restores it; daemon threads do not hold up process exit. Sidecars are
+    written straight to their final path, so a nearly finished job may complete.
     """
     _worker_stop.set()
+    with _worker_lock:
+        threads = list(_worker_threads)
     deadline = time.monotonic() + drain_seconds
-    for t in _worker_threads:
+    for t in threads:
         t.join(max(0.0, deadline - time.monotonic()))
-    task_queue.flush()
 
 
 # Create worker threads
@@ -1679,7 +1809,7 @@ async def asr(
     encode: bool = Query(default=True, description="Encode audio first through ffmpeg"),
     output: Union[str, None] = Query(default="srt", json_schema_extra={"enum": ["txt", "vtt", "srt", "tsv", "json"]}),
     word_timestamps: bool = Query(default=False, description="Word-level timestamps"),
-    priority: Union[int, None] = Query(default=None, ge=0, le=9,
+    priority: int = Query(default=1, ge=0, le=9,
         description="Queue priority 0-9, lower runs first (uploads floor at 1)"),
 ):
     """
@@ -3588,6 +3718,9 @@ def _planned_subtitle_exists(file_path: str, language: LanguageCode) -> bool:
         return True
     if planned.endswith(".lrc"):
         return False  # the job writes LRC; an existing SRT does not cover it
+    # Translate mode always writes English, as should_skip_file() assumes.
+    if transcribe_or_translate == 'translate':
+        language = LanguageCode.ENGLISH
     # The writer names the SRT from the language the backend detects, which can
     # differ from the requested one, so also accept a sidecar in this language.
     return has_external_subtitle_in_language(
@@ -4104,19 +4237,23 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
 
     return task_queue.put(task)
 
-def restore_queue() -> int:
+def restore_queue(stop=None) -> int:
     """Queue again the file jobs saved before the last shutdown. Normal skip rules apply, so a file
     that got subtitles meanwhile (or no longer exists) is left alone. Returns how many were queued.
 
     Replay is idempotent and non-destructive: the saved records stay on disk until every
     one of them has been re-admitted or dropped, so a stop during replay just replays
-    them again next time.
+    them again next time. With `stop` (a threading.Event), an interrupted replay leaves
+    the records it did not reach on disk.
     """
     saved = task_queue.take_saved()
     queued = 0
     resolved = set()  # records this replay reached; anything else stays on disk
     try:
         for rec in saved:
+            if stop is not None and stop.is_set():
+                logging.info("Shutdown during queue restore; the remaining jobs stay saved for the next start")
+                break
             path = rec.pop("path")
             try:
                 rec.pop("type", None)
@@ -4731,10 +4868,12 @@ def get_jellyfin_admin(users):
     raise Exception("Unable to find administrator user in Jellyfin")
 
 def has_audio(file_path):
-    if not is_valid_path(file_path):
+    # Extension first: it costs nothing, while is_valid_path stats the file, which on a network
+    # share is a round trip for every sidecar, image and .nfo in a scanned folder.
+    if not (has_video_extension(file_path) or has_audio_extension(file_path)):
         return False
 
-    if not (has_video_extension(file_path) or has_audio_extension(file_path)):
+    if not is_valid_path(file_path):
         return False
 
     facts = probe_cache.get_facts(file_path, ffmpeg.probe)
@@ -5520,7 +5659,10 @@ def _watch_folders(paths):
 
 
 def stop_watching():
-    """Stop the process-wide observers and prevent them from restarting."""
+    """Stop the process-wide observers and prevent them from restarting.
+
+    Admit threads are told to exit; one still probing a file may outlive this call.
+    """
     global _observer, _event_observer, _watcher_stopped, _settle_worker, _admit_jobs, _admit_threads
     global _inotify_folders
     with _watcher_lock:
@@ -5682,12 +5824,13 @@ def _walk_with_prefetch(path, onerror, workers):
     finally:
         pool.shutdown()
 
-def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
+def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE, stop=None):
     # The directory listing cache is only valid for the duration of one scan.
     with _dir_cache_scan():
-        return _transcribe_existing(transcribe_folders, forceLanguage)
+        return _transcribe_existing(transcribe_folders, forceLanguage, stop)
 
-def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
+def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE, stop=None):
+    """Scan and queue. With `stop` (a threading.Event), an interrupted scan ends early."""
     transcribe_folders = transcribe_folders.split("|")
     logging.info("Starting to search folders to see if we need to create subtitles.")
     logging.debug("The folders are:")
@@ -5701,7 +5844,11 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
         logging.warning(f"Cannot read {err.filename}: {err.strerror}. Check that PUID/PGID can read this folder.")
 
     workers = _probe_workers()
+    interrupted = False
     for path in transcribe_folders:
+        if stop is not None and stop.is_set():
+            interrupted = True
+            break
         logging.debug(path)
         found_before, queued_before = summary["files_found"], summary["queued"]
         if not os.path.exists(path):
@@ -5718,18 +5865,29 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
         else:
             with closing(_walk_with_prefetch(path, _walk_error, workers)) as walk:
                 for root, files in walk:
+                    if stop is not None and stop.is_set():
+                        interrupted = True
+                        break
                     for file in files:
+                        if stop is not None and stop.is_set():
+                            interrupted = True
+                            break
                         summary["files_found"] += 1
                         file_path = os.path.join(root, file)
                         if gen_subtitles_queue(path_mapping(file_path), transcribe_or_translate, forceLanguage):
                             summary["queued"] += 1
+                    if interrupted:
+                        break
         found = summary["files_found"] - found_before
         queued = summary["queued"] - queued_before
         summary["folders"].append({"path": path, "files_found": found, "queued": queued, "exists": True})
         logging.info(f"Finished scanning {path}: {found} files found, {queued} queued for subtitles "
                      f"(the rest had no audio, aren't media files, were already queued, or matched a skip rule).")
+        if interrupted:
+            logging.info("Shutdown requested; stopping the folder scan.")
+            break
     # Set up the observer to watch for new files
-    if monitor:
+    if monitor and not interrupted:
         _watch_folders(transcribe_folders)
         logging.info("Finished searching and queueing files for transcription. Now watching for new files.")
 
