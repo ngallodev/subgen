@@ -592,6 +592,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._active_items[task_id] = item
         rec = _persist_record(item) if self._persist_path else None
         if rec is not None:
+            if self._persisted.get(task_id) == rec:
+                # Already in the snapshot as is, such as a saved job re-admitted by replay:
+                # rewriting the whole file for each replayed job would cost O(n^2) writes.
+                return False
             self._persisted[task_id] = rec
             return self._save()
         return False
@@ -928,6 +932,7 @@ def _flush_queue_bounded(flush_seconds: float) -> bool:
 # admission in flight at exit.
 _PRODUCER_WAIT_SECONDS = 1.0
 _PRODUCER_GRACE_SECONDS = 0.5
+_PRODUCER_FLUSH_SECONDS = 2.0  # keeps the worst case (1 + 1 + 5 + 0.5 + 2 s) under Docker's 10 s stop timeout
 
 
 def _finish_admissions_then_save(producers) -> bool:
@@ -948,7 +953,7 @@ def _finish_admissions_then_save(producers) -> bool:
     saved = _stop_workers()  # bounded drain, then the final save
     if busy:
         time.sleep(_PRODUCER_GRACE_SECONDS)
-        saved = _flush_queue_bounded(5.0)
+        saved = _flush_queue_bounded(_PRODUCER_FLUSH_SECONDS)
     return saved
 
 

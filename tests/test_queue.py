@@ -249,6 +249,18 @@ class TestPersistence:
         again = DeduplicatedQueue(persist_path=str(f))
         assert sorted(r["path"] for r in again.take_saved()) == ["/tv/a.mkv", "/tv/b.mkv", "/tv/new.mkv"]
 
+    def test_replaying_saved_jobs_does_not_rewrite_the_snapshot_per_job(self, tmp_path):
+        f = tmp_path / "queue.json"
+        saved = [{"path": f"/tv/{n}.mkv", "type": "transcribe"} for n in range(50)]
+        f.write_text(json.dumps(saved))
+        q = DeduplicatedQueue(persist_path=str(f))
+        for rec in q.take_saved():
+            assert q.put(dict(rec)) is True
+        assert q.stats()["persist_writes"] == 0, "the replayed jobs are already on disk"
+        q.finish_restore()
+        assert q.stats()["persist_writes"] == 1
+        assert json.loads(f.read_text()) == saved
+
     def test_finish_restore_after_replay_admission_keeps_only_live_jobs(self, tmp_path):
         f = tmp_path / "queue.json"
         f.write_text(json.dumps([{"path": "/tv/old.mkv", "type": "transcribe"}]))
