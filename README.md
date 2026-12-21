@@ -493,7 +493,7 @@ Subgen exposes two endpoints that match the [OpenAI Whisper API](https://platfor
 | `response_format` | `json` (default), `text`, `srt`, `vtt`, `verbose_json` |
 | `model` | Accepted but ignored — subgen uses its configured model |
 | `temperature` | Accepted but ignored |
-| `priority` | Optional queue priority `0-9` (default `1`, lower runs first; uploads floor at `1`). Not part of the OpenAI API. |
+| `priority` | Optional base queue priority `0-9` (default `1`, lower runs first; uploads floor at `1`). Aging (`QUEUE_AGING_SECONDS`) can move a waiting job ahead of others, so this sets a starting point rather than a fixed order. Requests that differ only in `priority` run separate inference jobs, so identical audio sent at two priorities is transcribed twice. Not part of the OpenAI API. |
 
 **Example:**
 ```bash
@@ -505,7 +505,7 @@ curl -X POST http://<your-ip>:9000/v1/audio/transcriptions \
 
 `verbose_json` returns segments with start/end timestamps.
 
-**Bazarr / whisper-asr-webservice endpoint (`POST /asr`):** query parameters `task` (`transcribe` or `translate`), `language`, `output` (`srt` default, `vtt`, `txt`, `tsv`, `json`), `encode` (`false` for raw 16 kHz mono PCM, which is what Bazarr sends), `video_file` and `priority`. `priority` is `0-9` with `1` as the default and lower running first: `0` is reserved for language detection, so uploads floor at `1`, and `2` shares the lane with folder-scan file jobs. Requests that differ only in `priority` run separate inference jobs. `POST /detect-language` returns `{"detected_language": ..., "language_code": ...}`.
+**Bazarr / whisper-asr-webservice endpoint (`POST /asr`):** query parameters `task` (`transcribe` or `translate`), `language`, `output` (`srt` default, `vtt`, `txt`, `tsv`, `json`), `encode` (`false` for raw 16 kHz mono PCM, which is what Bazarr sends), `video_file` and `priority`. `priority` is a base queue priority, `0-9`, with `1` as the default and lower running first: `0` is reserved for language detection, so uploads floor at `1`, and `2` shares the lane with folder-scan file jobs. Aging (`QUEUE_AGING_SECONDS`) can reorder jobs across lanes, so treat it as a starting point rather than a fixed order. Requests that differ only in `priority` run separate inference jobs, so identical audio sent at two priorities is transcribed twice. `POST /detect-language` returns `{"detected_language": ..., "language_code": ...}`.
 
 ---
 
