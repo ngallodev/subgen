@@ -2,6 +2,7 @@
 import logging
 import os
 import threading
+import time
 
 import pytest
 
@@ -67,10 +68,10 @@ def test_prefetch_window_caps_a_single_large_directory(tmp_path, monkeypatch):
             self.submitted += 1
             return object()
 
-        def shutdown(self, wait=True, cancel_futures=False):
+        def shutdown(self):
             pass
 
-    monkeypatch.setattr(subgen, "ThreadPoolExecutor", RecordingPool)
+    monkeypatch.setattr(subgen, "_ProbePrefetchPool", RecordingPool)
     monkeypatch.setattr(subgen, "path_mapping", lambda p: p)
 
     workers = 2
@@ -78,6 +79,40 @@ def test_prefetch_window_caps_a_single_large_directory(tmp_path, monkeypatch):
     assert [r for r, _ in walked] == [str(root)]
     assert set(walked[0][1]) == set(os.listdir(root))
     assert pools and pools[0].submitted <= workers * subgen._PROBE_LOOKAHEAD_PER_WORKER
+
+
+def test_stuck_prefetch_probe_does_not_hold_up_the_walk_or_exit(tmp_path, monkeypatch):
+    """A probe that never returns (an unresponsive share) delays the end of the walk by at most
+    the pool's shutdown wait, and its thread is a daemon, so interpreter exit doesn't wait for it."""
+    root = tmp_path / "share"
+    root.mkdir()
+    for i in range(4):
+        (root / f"ep{i}.mkv").touch()
+    release = threading.Event()
+    started = threading.Event()
+
+    def stuck_probe(*args, **kwargs):
+        started.set()
+        release.wait(30)
+
+    monkeypatch.setattr(subgen.probe_cache, "get_facts", stuck_probe)
+    monkeypatch.setattr(subgen, "path_mapping", lambda p: p)
+    try:
+        walk = subgen._walk_with_prefetch(str(root), None, 2)
+        assert next(walk)[0] == str(root)
+        assert started.wait(5)
+        begin = time.monotonic()
+        walk.close()
+        elapsed = time.monotonic() - begin
+        assert elapsed < subgen._ProbePrefetchPool._SHUTDOWN_WAIT_SECONDS + 1.0
+        stuck = [t for t in threading.enumerate() if t.name.startswith("probe-prefetch")]
+        assert stuck and all(t.daemon for t in stuck)
+    finally:
+        release.set()
+    deadline = time.monotonic() + 5
+    while any(t.name.startswith("probe-prefetch") for t in threading.enumerate()):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
 
 
 def test_external_subtitle_decisions_identical_with_cache(tmp_path, monkeypatch):
