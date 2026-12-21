@@ -548,6 +548,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(records, f)
             os.replace(tmp, self._persist_path)
+            self._persist_warned = False
             return True
         except Exception as e:
             with self._lock:
@@ -633,8 +634,8 @@ class DeduplicatedQueue(queue.PriorityQueue):
         refused by dedupe and then wait on an event nobody will signal. The job owns
         the container for its whole lifetime; waiters never remove it.
 
-        Acceptance follows put(): the returned container means the job is queued in
-        memory, and it is durable once a snapshot write succeeds (see put()).
+        Uploads carry their audio and are never saved to the snapshot: the returned
+        container means the job is queued in memory only, and it is lost on a restart.
         """
         with self._lock:
             task_id = item["path"]
