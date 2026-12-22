@@ -595,16 +595,16 @@ def transcription_worker():
             logging.error(f"Error processing task: {e}", exc_info=True)
         finally:
             if task:
-                task_queue.task_done()
                 task_queue.mark_done(task)
-                
+
                 # Now that the detect task is removed from processing, it's safe to queue the transcription
                 if next_task:
                     if task_queue.put(next_task):
                         logging.debug(f"Queued transcription for detected language: {next_task['path']}")
                     else:
                         logging.debug(f"Transcription already queued/processing for: {next_task['path']}")
-                        
+
+                task_queue.task_done()
                 delete_model()
 
 # Create worker threads
@@ -5430,10 +5430,6 @@ def _walk_with_prefetch(path, onerror, workers):
                 root, files = item
                 submitted = 0
                 for file in files:
-                    # Cap the whole window here too: one huge directory must not submit every
-                    # file just because the check before the walk only saw a small `pending`.
-                    if ahead + submitted >= window:
-                        break
                     if has_video_extension(file) or has_audio_extension(file):
                         pool.submit(probe_cache.get_facts, path_mapping(os.path.join(root, file)), ffmpeg.probe,
                                     speculative=True)

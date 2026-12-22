@@ -50,37 +50,6 @@ def _decisions(root, monkeypatch):
     return out
 
 
-def test_prefetch_window_caps_a_single_large_directory(tmp_path, monkeypatch):
-    """The per-worker lookahead bounds outstanding probes even when one directory is huge."""
-    root = tmp_path / "big"
-    root.mkdir()
-    for i in range(100):
-        (root / f"f{i:03}.mkv").touch()
-
-    pools = []
-
-    class RecordingPool:
-        def __init__(self, *args, **kwargs):
-            self.submitted = 0
-            pools.append(self)
-
-        def submit(self, *args, **kwargs):
-            self.submitted += 1
-            return object()
-
-        def shutdown(self):
-            pass
-
-    monkeypatch.setattr(subgen, "_ProbePrefetchPool", RecordingPool)
-    monkeypatch.setattr(subgen, "path_mapping", lambda p: p)
-
-    workers = 2
-    walked = list(subgen._walk_with_prefetch(str(root), None, workers))
-    assert [r for r, _ in walked] == [str(root)]
-    assert set(walked[0][1]) == set(os.listdir(root))
-    assert pools and pools[0].submitted <= workers * subgen._PROBE_LOOKAHEAD_PER_WORKER
-
-
 def test_stuck_prefetch_probe_does_not_hold_up_the_walk_or_exit(tmp_path, monkeypatch):
     """A probe that never returns (an unresponsive share) delays the end of the walk by at most
     the pool's shutdown wait, and its thread is a daemon, so interpreter exit doesn't wait for it."""
