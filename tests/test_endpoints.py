@@ -245,6 +245,15 @@ class TestAsr:
         body = resp.json()
         assert body.get("status") == "error"
 
+    @pytest.mark.parametrize("value", ["-1", "10"])
+    def test_priority_out_of_range_rejected(self, client, value):
+        resp = client.post(f"/asr?priority={value}", files={"audio_file": ("a.wav", b"RIFF0000", "audio/wav")})
+        assert resp.status_code == 422
+
+    def test_priority_zero_is_accepted(self, client):
+        resp = client.post("/asr?priority=0", files={"audio_file": ("a.wav", b"RIFF0000", "audio/wav")})
+        assert resp.status_code == 200
+
 
 class TestBackendAndParamValidation:
     def test_detect_language_uses_whispercpp(self, client, monkeypatch):
