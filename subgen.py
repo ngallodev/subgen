@@ -271,6 +271,13 @@ ignore_forced_subtitles = convert_to_bool(os.getenv('IGNORE_FORCED_SUBTITLES', T
 should_whisper_detect_audio_language = convert_to_bool(os.getenv('SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE', False))
 show_in_subname_subgen = convert_to_bool(os.getenv('SHOW_IN_SUBNAME_SUBGEN', True))
 show_in_subname_model = convert_to_bool(os.getenv('SHOW_IN_SUBNAME_MODEL', True))
+# Extra strings that may follow the video stem in a sidecar name and count as a tag, e.g.
+# "(sub-english).xyz" for "episode(sub-english).xyz.en.srt". Pipe-separated, case-insensitive.
+extra_subtitle_tags = [
+    tag.strip().lstrip("._- ").lower()
+    for tag in os.getenv('EXTRA_SUBTITLE_TAGS', '').split("|")
+    if tag.strip().lstrip("._- ")
+]
 
 # Advanced Configuration
 try:
@@ -4157,6 +4164,61 @@ def _dir_cache_scan():
     finally:
         _scan_dir_cache.cache = None
 
+def _build_subtitle_tag_words() -> frozenset:
+    """Tokens that may follow a video stem in a sidecar name.
+
+    Language aliases, the markers subgen writes, and whisper model names: the README
+    collection plus whichever model is configured.
+    """
+    words = {"forced", "subgen", "sdh"}
+    for lang in LanguageCode:
+        for alias in (lang.iso_639_1, lang.iso_639_2_t, lang.iso_639_2_b, lang.name_en, lang.name_native):
+            if alias:
+                words.add(alias.lower())
+    for name in (*_WHISPER_MODEL_TO_GGUF, whisper_model):
+        words.update(word.lower() for word in re.split(r"[._\-\s]+", name)
+                      if word and any(c.isalpha() for c in word))
+    return frozenset(words)
+
+_SUBTITLE_TAG_WORDS = _build_subtitle_tag_words()
+
+def _is_subtitle_tag(token: str) -> bool:
+    """Can this token follow a video stem in a sidecar name? (language, marker or model name)"""
+    return token.lower() in _SUBTITLE_TAG_WORDS
+
+def _starts_with_extra_tag(rest: str) -> bool:
+    """Does the text after the video stem start with a configured EXTRA_SUBTITLE_TAGS string?"""
+    rest = rest.lower()
+    for tag in extra_subtitle_tags:
+        tag = tag.lower()
+        if rest.startswith(tag) and (len(rest) == len(tag) or not rest[len(tag)].isalnum()):
+            return True
+    return False
+
+def _first_token_after_stem(tail: str):
+    """The token right after the video stem, or None when no separator follows the stem."""
+    if not tail or tail[0].isalnum():
+        return None
+    token = re.match(r"[^._\-\s]+", tail.lstrip("._- \t"))
+    return token.group(0) if token else None
+
+def _sidecar_parts(video_name: str, subtitle_name: str):
+    """Tokens after the video stem if this sidecar belongs to the video, else None.
+
+    The subtitle stem must be the video stem, or the video stem followed by a separator and
+    a known tag (or an EXTRA_SUBTITLE_TAGS string). Tags after the first one are not checked:
+    generated names look like "<stem>.subgen.<model>.<lang>.srt". This keeps
+    "batman returns.en.srt" from counting for "batman.mkv".
+    """
+    if not subtitle_name.startswith(video_name):
+        return None
+    tail = subtitle_name[len(video_name):]
+    if tail:
+        first = _first_token_after_stem(tail)
+        if not _starts_with_extra_tag(tail.lstrip("._- \t")) and (first is None or not _is_subtitle_tag(first)):
+            return None
+    return tail.lstrip("._- ").split(".") if tail else []
+
 def has_external_subtitle_in_language(video_file: str, target_language: LanguageCode, recursion: bool = True, only_match_subgen_subtitles: bool = False) -> bool:
     """Checks if the given folder has a subtitle file with the given language.
     Args:
@@ -4168,7 +4230,7 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
         bool: True if a matching subtitle file is found, False otherwise.
     """
     video_folder = os.path.dirname(video_file)
-    video_name = os.path.splitext(os.path.basename(video_file))[0]
+    video_name = os.path.splitext(os.path.basename(video_file))[0].rstrip("._- ")
 
     cache = getattr(_scan_dir_cache, "cache", None)
     listing = cache.listing(video_folder) if cache is not None else _read_subtitle_dir(video_folder)
@@ -4178,18 +4240,11 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
 
     for file_name in listing.files:
         subtitle_name, ext = os.path.splitext(file_name)
+        subtitle_name = subtitle_name.rstrip("._- ")
 
-        # The subtitle must belong to this video: the exact stem, or the stem followed by a
-        # separator. A bare startswith() would let "episode2.eng.srt" count for "episode.mkv".
-        if subtitle_name == video_name:
-            remainder = ""
-        elif subtitle_name.startswith(video_name + "."):
-            remainder = subtitle_name[len(video_name) + 1:]
-        else:
+        subtitle_parts = _sidecar_parts(video_name, subtitle_name)
+        if subtitle_parts is None:
             continue
-
-        # Extract parts after video filename
-        subtitle_parts = remainder.split(".") if remainder else []
 
         # Forced subtitles only cover a small portion of dialogue, so (as with
         # embedded forced tracks) they don't count as full coverage. Check the
@@ -5348,6 +5403,8 @@ def _probe_workers() -> int:
 
 # How many files the prefetching walk may run ahead of the decision loop, per worker. Keeps the
 # probed-but-unused entries far below probe_cache.MEMO_SIZE so they are not evicted before use.
+# A single directory is submitted whole, so a folder with more than MEMO_SIZE media files can
+# still evict entries the consumer hasn't reached; those are simply probed again when reached.
 _PROBE_LOOKAHEAD_PER_WORKER = 8
 
 def _walk_unskipped(path, onerror):
@@ -5407,9 +5464,11 @@ class _ProbePrefetchPool:
 def _walk_with_prefetch(path, onerror, workers):
     """Yields (root, files) like _walk_unskipped and, with workers > 1, probes files ahead.
 
-    Probes for up to workers * _PROBE_LOOKAHEAD_PER_WORKER media files are submitted to
-    _ProbePrefetchPool before the consumer reaches them, so the cache is warm when the decision
-    loop does. A failed probe is simply not cached and the decision loop re-probes it.
+    The walk stays at most workers * _PROBE_LOOKAHEAD_PER_WORKER probes ahead of the consumer
+    across folders before yielding one, and a directory is submitted whole: the walker never
+    resumes prefetching inside it, so a per-directory cap would leave the rest of a large folder
+    cold. The cache is warm when the decision loop reaches most files. A failed probe is simply
+    not cached and the decision loop re-probes it.
     """
     walker = _walk_unskipped(path, onerror)
     if workers <= 1:
