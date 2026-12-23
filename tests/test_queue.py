@@ -238,13 +238,54 @@ class TestPersistence:
         second = DeduplicatedQueue(persist_path=str(f))
         assert second.take_saved() == original
 
-    def test_no_save_during_replay_and_one_save_after(self, tmp_path):
+    def test_admission_during_replay_is_saved(self, tmp_path):
+        f = tmp_path / "queue.json"
+        f.write_text(json.dumps([{"path": "/tv/a.mkv", "type": "transcribe"}, {"path": "/tv/b.mkv", "type": "transcribe"}]))
+        q = DeduplicatedQueue(persist_path=str(f))
+        q.take_saved()
+        assert q.put(_task("/tv/new.mkv")) is True
+        # simulated stop before finish_restore(): the next start must see the unreplayed
+        # records and the job admitted during replay
+        again = DeduplicatedQueue(persist_path=str(f))
+        assert sorted(r["path"] for r in again.take_saved()) == ["/tv/a.mkv", "/tv/b.mkv", "/tv/new.mkv"]
+
+    def test_replaying_saved_jobs_does_not_rewrite_the_snapshot_per_job(self, tmp_path):
+        f = tmp_path / "queue.json"
+        saved = [{"path": f"/tv/{n}.mkv", "type": "transcribe"} for n in range(50)]
+        f.write_text(json.dumps(saved))
+        q = DeduplicatedQueue(persist_path=str(f))
+        for rec in q.take_saved():
+            assert q.put(dict(rec)) is True
+        assert q.stats()["persist_writes"] == 0, "the replayed jobs are already on disk"
+        q.finish_restore()
+        assert q.stats()["persist_writes"] == 1
+        assert json.loads(f.read_text()) == saved
+
+    def test_replaying_legacy_snapshot_with_tokens_does_not_rewrite_per_job(self, tmp_path):
+        f = tmp_path / "queue.json"
+        legacy = [{"path": f"/tv/{n}.mkv", "type": "transcribe", "plex_item_id": str(n),
+                   "plex_server": "srv", "plex_token": "secret", "jellyfin_token": "secret2",
+                   "_arrival": 12.5} for n in range(10)]
+        f.write_text(json.dumps(legacy))
+        q = DeduplicatedQueue(persist_path=str(f))
+        saved = q.take_saved()
+        assert len(saved) == 10
+        assert not any("plex_token" in r or "jellyfin_token" in r or "_arrival" in r for r in saved)
+        for rec in saved:
+            assert q.put(dict(rec)) is True
+        assert q.stats()["persist_writes"] == 0, "replay must not rewrite the file for each job"
+        q.finish_restore()
+        assert q.stats()["persist_writes"] == 1
+        on_disk = f.read_text()
+        assert "secret" not in on_disk and "_arrival" not in on_disk
+        assert [r["plex_item_id"] for r in json.loads(on_disk)] == [str(n) for n in range(10)]
+
+    def test_finish_restore_after_replay_admission_keeps_only_live_jobs(self, tmp_path):
         f = tmp_path / "queue.json"
         f.write_text(json.dumps([{"path": "/tv/old.mkv", "type": "transcribe"}]))
         q = DeduplicatedQueue(persist_path=str(f))
         q.take_saved()
         q.put(_task("/tv/new.mkv"))
-        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/old.mkv"]
         q.finish_restore()
         assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/new.mkv"]
 
@@ -432,3 +473,289 @@ class TestLockSplitAndStats:
         assert stats["admitted"] == 1 and stats["rejected"] == 1
         assert stats["dequeued"] == 1 and stats["completed"] == 1
         assert stats["persist_writes"] >= 2
+
+    def test_failed_write_stays_pending_and_retries(self, tmp_path, monkeypatch):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        q.put(_task("/tv/a.mkv"))
+        real_write = q._write_snapshot
+        failures = [1]
+
+        def flaky(records):
+            if failures:
+                failures.pop()
+                return False
+            return real_write(records)
+
+        monkeypatch.setattr(q, "_write_snapshot", flaky)
+        q.put(_task("/tv/b.mkv"))
+        assert q._dirty is True, "a failed write must stay pending, not look durable"
+        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]
+        q.put(_task("/tv/c.mkv"))  # the next snapshot-changing put retries and carries b along
+        assert q._dirty is False
+        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv", "/tv/b.mkv", "/tv/c.mkv"]
+        assert q.stats()["persist_writes"] == 2  # the seed write plus the successful retry
+
+    def test_unwritable_path_accepts_counts_and_recovers(self, tmp_path):
+        blocker = tmp_path / "blocked"
+        blocker.write_text("a regular file, so the queue directory can't be created")
+        f = blocker / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        assert q.put(_task("/tv/a.mkv")) is True
+        assert q.put(_task("/tv/b.mkv")) is True
+        assert q.stats()["persist_failures"] == 2
+        assert q._dirty is True
+        blocker.unlink()
+        blocker.mkdir()
+        assert q.put(_task("/tv/c.mkv")) is True
+        assert q._dirty is False
+        assert sorted(r["path"] for r in json.loads(f.read_text())) == ["/tv/a.mkv", "/tv/b.mkv", "/tv/c.mkv"]
+
+    def test_concurrent_producers_converge_on_disk(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+
+        def produce(t):
+            for i in range(25):
+                q.put(_task(f"/tv/{t}-{i}.mkv"))
+
+        threads = [threading.Thread(target=produce, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert sorted(r["path"] for r in json.loads(f.read_text())) == sorted(q.get_queued_tasks())
+
+
+class TestCounters:
+    """admitted - completed == queued + processing, across file jobs, uploads and handoffs."""
+
+    def _assert_invariant(self, q):
+        stats = q.stats()
+        assert stats["admitted"] - stats["completed"] == q.queued_count() + q.processing_count()
+
+    def test_file_upload_join_and_handoff_are_counted(self, tmp_path):
+        q = DeduplicatedQueue(persist_path=str(tmp_path / "queue.json"))
+        upload = {"path": "up1", "type": "asr", "audio_content": b"x"}
+
+        assert q.put(_task("/tv/a.mkv", "detect_language")) is True
+        self._assert_invariant(q)
+        assert q.stats()["admitted"] == 1
+
+        first = q.put_upload(dict(upload))
+        joined = q.put_upload(dict(upload))
+        assert joined is first
+        stats = q.stats()
+        assert stats["admitted"] == 2 and stats["joined"] == 1 and stats["completed"] == 0
+        self._assert_invariant(q)
+
+        detect = q.get()
+        assert detect["path"] == "/tv/a.mkv"
+        follow_up = _task("/tv/a.mkv")
+        assert q.handoff(detect, follow_up) is True
+        stats = q.stats()
+        assert stats["admitted"] == 3 and stats["completed"] == 1 and stats["handoffs"] == 1
+        self._assert_invariant(q)
+
+        for _ in range(2):
+            item = q.get()
+            q.mark_done(item)
+            q.task_done()
+        stats = q.stats()
+        assert stats["admitted"] == 3 and stats["completed"] == 3 and stats["joined"] == 1
+        assert q.queued_count() == 0 and q.processing_count() == 0
+        self._assert_invariant(q)
+
+
+class TestShutdown:
+    def test_get_with_stop_leaves_the_backlog(self, q):
+        import queue as _queue
+        q.put(_task("/a.mkv"))
+        stop = threading.Event()
+        stop.set()
+        with pytest.raises(_queue.Empty):
+            q.get(block=True, timeout=1, stop=stop)
+        assert len(q.get_queued_tasks()) == 1
+
+    def test_get_wakes_on_stop(self, q):
+        import queue as _queue
+        stop = threading.Event()
+        threading.Timer(0.1, stop.set).start()
+        started = time.monotonic()
+        with pytest.raises(_queue.Empty):
+            q.get(block=True, timeout=5, stop=stop)
+        assert time.monotonic() - started < 2
+
+    def test_job_put_after_stop_is_left_queued(self, q):
+        import queue as _queue
+        stop = threading.Event()
+        outcome = []
+
+        def worker():
+            try:
+                outcome.append(q.get(block=True, timeout=5, stop=stop))
+            except _queue.Empty:
+                outcome.append("empty")
+
+        t = threading.Thread(target=worker)
+        t.start()
+        time.sleep(0.1)  # let the worker block inside the heap wait
+        stop.set()
+        q.put(_task("/a.mkv"))
+        t.join(2)
+        assert outcome == ["empty"]
+        assert q.get_queued_tasks() == ["/a.mkv"]
+        assert q.processing_count() == 0 and q.stats()["dequeued"] == 0
+        assert q.unfinished_tasks == 1
+        item = q.get()
+        assert item["path"] == "/a.mkv"
+        q.task_done()
+        assert q.unfinished_tasks == 0
+        q.join()
+
+    def test_restore_stops_on_shutdown_and_keeps_records(self, tmp_path, monkeypatch):
+        f = tmp_path / "queue.json"
+        records = [{"path": "/tv/a.mkv", "type": "transcribe"}, {"path": "/tv/b.mkv", "type": "transcribe"}]
+        f.write_text(json.dumps(records))
+        monkeypatch.setattr(subgen, "task_queue", DeduplicatedQueue(persist_path=str(f)))
+        stop = threading.Event()
+        stop.set()
+        assert subgen.restore_queue(stop=stop) == 0
+        assert json.loads(f.read_text()) == records
+
+    def test_scan_stops_on_shutdown(self, tmp_path):
+        (tmp_path / "a.mkv").touch()
+        stop = threading.Event()
+        stop.set()
+        summary = subgen.transcribe_existing(str(tmp_path), stop=stop)
+        assert summary["files_found"] == 0 and summary["queued"] == 0
+
+
+def test_stop_workers_keeps_an_inflight_job(tmp_path, monkeypatch):
+    f = tmp_path / "queue.json"
+    q = DeduplicatedQueue(persist_path=str(f))
+    monkeypatch.setattr(subgen, "task_queue", q)
+    q.put(_task("/tv/a.mkv"))
+    item = q.get()  # in progress: still saved until mark_done
+    subgen._stop_workers(drain_seconds=0)
+    assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]
+    q.task_done()
+    q.mark_done(item)
+    # The stop event wakes idle workers within the poll interval and ends the pool.
+    subgen._stop_workers(drain_seconds=1)
+    assert all(not t.is_alive() for t in subgen._worker_threads)
+
+
+class TestWorkerRefresh:
+    def test_skipped_job_still_refreshes_plex(self, tmp_path, monkeypatch):
+        video = tmp_path / "show.mkv"
+        video.touch()
+        open(subgen.name_subtitle(str(video), subgen.LanguageCode.ENGLISH), "w").close()
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "task_queue", DeduplicatedQueue())
+        monkeypatch.setattr(subgen, "_worker_stop", threading.Event())
+        generated = []
+        refreshed = []
+        monkeypatch.setattr(subgen, "gen_subtitles", lambda *a, **kw: generated.append(a))
+        monkeypatch.setattr(subgen, "refresh_plex_metadata", lambda *a: refreshed.append(a))
+        subgen.task_queue.put({"path": str(video), "type": "transcribe", "transcribe_or_translate": "transcribe",
+                               "force_language": subgen.LanguageCode.ENGLISH,
+                               "plex_item_id": "7", "plex_server": "srv", "plex_token": "tok"})
+        worker = threading.Thread(target=subgen.transcription_worker)
+        worker.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not refreshed and time.monotonic() < deadline:
+                time.sleep(0.02)
+        finally:
+            subgen._worker_stop.set()
+            worker.join(5)
+        assert generated == []
+        assert refreshed == [("7", "srv", "tok")]
+
+
+def test_stop_workers_returns_while_a_snapshot_write_blocks(tmp_path, monkeypatch):
+    f = tmp_path / "queue.json"
+    q = DeduplicatedQueue(persist_path=str(f))
+    monkeypatch.setattr(subgen, "task_queue", q)
+    release = threading.Event()
+    real_write = q._write_snapshot
+
+    def slow_write(records):
+        release.wait(10)
+        return real_write(records)
+
+    monkeypatch.setattr(q, "_write_snapshot", slow_write)
+    # The put() writes synchronously, so this thread holds the snapshot writer lock while blocked.
+    writer = threading.Thread(target=q.put, args=(_task("/tv/a.mkv"),), daemon=True)
+    writer.start()
+    time.sleep(0.1)
+    started = time.monotonic()
+    try:
+        subgen._stop_workers(drain_seconds=0)
+        assert time.monotonic() - started < 2
+    finally:
+        release.set()
+        writer.join(5)
+    assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]
+
+
+def _wait_for(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+class TestDelayedSave:
+    def test_burst_of_puts_coalesces_into_few_writes(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f), save_delay=0.2)
+        paths = [f"/tv/{i:04d}.mkv" for i in range(2000)]
+        started = time.monotonic()
+        for p in paths:
+            assert q.put(_task(p)) is True
+        assert time.monotonic() - started < 3
+        assert q.stats()["persist_writes"] < 50
+        time.sleep(0.5)
+        assert [r["path"] for r in json.loads(f.read_text())] == paths
+        assert q.stats()["persist_writes"] < 50
+
+    def test_mark_done_of_everything_empties_the_snapshot(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f), save_delay=0.2)
+        for i in range(20):
+            q.put(_task(f"/tv/{i}.mkv"))
+        assert _wait_for(lambda: f.exists() and len(json.loads(f.read_text())) == 20)
+        for _ in range(20):
+            item = q.get()
+            q.task_done()
+            q.mark_done(item)
+        assert _wait_for(lambda: json.loads(f.read_text()) == [])
+
+    def test_save_soon_skips_the_delay(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f), save_delay=5.0)
+        q.put(_task("/tv/a.mkv"))  # first write happens right away, then the delay applies
+        assert _wait_for(lambda: f.exists())
+        q.put(_task("/tv/b.mkv"))
+        time.sleep(0.2)
+        assert len(json.loads(f.read_text())) == 1  # still waiting out the delay
+        started = time.monotonic()
+        q.save_soon()
+        assert time.monotonic() - started < 0.2  # doesn't wait for the write
+        assert _wait_for(lambda: len(json.loads(f.read_text())) == 2, timeout=1.0)
+
+    def test_failed_write_is_retried_by_the_writer(self, tmp_path):
+        blocker = tmp_path / "blocked"
+        blocker.write_text("a regular file, so the queue directory can't be created")
+        f = blocker / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f), save_delay=0.2)
+        assert q.put(_task("/tv/a.mkv")) is True
+        assert _wait_for(lambda: q.stats()["persist_failures"] >= 1)
+        blocker.unlink()
+        blocker.mkdir()
+        assert _wait_for(lambda: f.exists(), timeout=2.0)  # no further put needed
+        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]

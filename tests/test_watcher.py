@@ -302,7 +302,7 @@ def test_stop_watching_stops_threads_and_prevents_restart(watcher, tmp_path):
 def test_lifespan_exit_stops_observer(watcher, monkeypatch, tmp_path):
     monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path))
     monkeypatch.setattr(subgen, "skip_startup_scan", False)
-    monkeypatch.setattr(subgen, "restore_queue", lambda: None)
+    monkeypatch.setattr(subgen, "restore_queue", lambda stop=None: None)
 
     async def run():
         async with subgen.lifespan(subgen.app):
@@ -783,7 +783,7 @@ def test_startup_jobs_watch_with_startup_scan_skipped(watcher, monkeypatch, tmp_
     monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
     monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path))
     monkeypatch.setattr(subgen, "skip_startup_scan", True)
-    monkeypatch.setattr(subgen, "restore_queue", lambda: 0)
+    monkeypatch.setattr(subgen, "restore_queue", lambda stop=None: 0)
 
     subgen._startup_jobs()
     _wait_for(lambda: str(tmp_path) in subgen._watched_roots)
@@ -802,7 +802,7 @@ def test_file_created_during_startup_restore_is_admitted(watcher, monkeypatch, t
     restoring = threading.Event()
     finish_restore = threading.Event()
 
-    def slow_restore():
+    def slow_restore(stop=None):
         restoring.set()
         finish_restore.wait(15)
         return 0

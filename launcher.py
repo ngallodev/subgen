@@ -159,10 +159,19 @@ def main():
         #print(f"DEBUG environment variable for subgen.py: {os.getenv('DEBUG')}")
         #print(f"APPEND environment variable for subgen.py: {os.getenv('APPEND')}")
         print(f'Launching {subgen_script_to_run}')
+        cmd = [sys.executable, '-u', subgen_script_to_run]
         try:
-            subprocess.run([sys.executable, '-u', subgen_script_to_run], check=True)
-        except FileNotFoundError:
-            print(f"Error: Could not find {subgen_script_to_run}. Make sure it was downloaded correctly.")
+            if os.name == 'posix':
+                # Replace this process so subgen runs as PID 1 in Docker and gets SIGTERM
+                # directly; a child process would never see it and be killed after the timeout.
+                sys.stdout.flush()
+                os.execv(sys.executable, cmd)
+            else:
+                # Windows has no real exec: os.execv starts a new process and exits this one,
+                # detaching subgen from the console. Run it as a child there.
+                subprocess.run(cmd, check=True)
+        except OSError as e:
+            print(f"Error: Could not run {subgen_script_to_run} ({e}). Make sure it was downloaded correctly.")
         except subprocess.CalledProcessError as e:
             print(f"Error running {subgen_script_to_run}: {e}")
 
