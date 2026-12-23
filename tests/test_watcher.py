@@ -1292,6 +1292,106 @@ def test_folder_scanner_picks_up_a_folder_it_could_not_read_at_startup(watcher, 
     assert sorted(admitted) == expected
 
 
+def _retry_threads():
+    return [t for t in threading.enumerate() if t.name == "watcher-retry" and t.is_alive()]
+
+
+def test_unreadable_root_is_watched_and_scanned_once_it_can_be_read_again(watcher, monkeypatch, tmp_path, caplog):
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        pytest.skip("needs a user that permissions apply to")
+    monkeypatch.setattr(subgen, "skip_startup_scan", False)
+    monkeypatch.setattr(subgen, "_REPOLL_MAX_SECONDS", TEST_POLL_SECONDS * 4)
+    caplog.set_level(logging.DEBUG)
+    share = tmp_path / "share"
+    monkeypatch.setattr(subgen, "transcribe_folders", str(share))
+    (share / "Season 01").mkdir(parents=True)
+    (share / "Season 01" / "e01.mkv").write_bytes(b"media")
+    share.chmod(0)
+    try:
+        admitted = []
+        monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+        assert subgen._watch_folders((str(share),)) == [str(share)]
+        time.sleep(TEST_POLL_SECONDS * 10)
+        assert not admitted and str(share) not in subgen._watched_roots
+    finally:
+        share.chmod(0o755)
+    _wait_for(lambda: str(share) in subgen._watched_roots)
+    # The startup scan never saw this root, so what was already in it is reported once.
+    _wait_for(lambda: admitted)
+    assert admitted == [str(share / "Season 01" / "e01.mkv")]
+    (share / "e02.mkv").write_bytes(b"media")
+    _wait_for(lambda: len(admitted) == 2, timeout=TEST_SETTLE_SECONDS + 5)
+    assert sorted(admitted) == [str(share / "Season 01" / "e01.mkv"), str(share / "e02.mkv")]
+    assert [r.levelno for r in caplog.records if r.message.startswith(f"Cannot watch {share}:")] == [logging.WARNING]
+    assert "Trying again in the background" in caplog.text
+    _wait_for(lambda: not _retry_threads())
+
+
+def test_missing_root_is_watched_once_it_appears(watcher, monkeypatch, tmp_path):
+    monkeypatch.setattr(subgen, "skip_startup_scan", True)
+    monkeypatch.setattr(subgen, "_REPOLL_MAX_SECONDS", TEST_POLL_SECONDS * 4)
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    share = tmp_path / "mnt" / "tv"  # not mounted yet
+    monkeypatch.setattr(subgen, "transcribe_folders", str(share))
+    assert subgen._watch_folders((str(share),)) == [str(share)]
+    time.sleep(TEST_POLL_SECONDS * 6)
+    assert not subgen._watched_roots
+    (share / "Show").mkdir(parents=True)
+    _wait_for(lambda: str(share) in subgen._watched_roots)
+    (share / "Show" / "e01.mkv").write_bytes(b"media")
+    _wait_for(lambda: admitted, timeout=TEST_SETTLE_SECONDS + 5)
+    assert admitted == [str(share / "Show" / "e01.mkv")]  # skip_startup_scan: only the new file
+
+
+def test_unwatchable_root_gets_one_retry_thread(watcher, monkeypatch, tmp_path):
+    monkeypatch.setattr(subgen, "_REPOLL_MAX_SECONDS", TEST_POLL_SECONDS * 4)
+    share, other = tmp_path / "missing", tmp_path / "other"
+    monkeypatch.setattr(subgen, "transcribe_folders", f"{share}|{other}")
+    for _ in range(3):  # a /batch request naming the same root again
+        assert subgen._watch_folders((str(share),)) == [str(share)]
+    time.sleep(TEST_POLL_SECONDS * 6)
+    assert len(_retry_threads()) == 1 and list(subgen._retrying_roots) == [str(share)]
+    subgen._watch_folders((str(other),))
+    assert len(_retry_threads()) == 2
+
+
+def test_root_retry_stops_when_watching_stops(watcher, monkeypatch, tmp_path):
+    monkeypatch.setattr(subgen, "_REPOLL_MAX_SECONDS", TEST_POLL_SECONDS * 4)
+    share = tmp_path / "missing"
+    monkeypatch.setattr(subgen, "transcribe_folders", str(share))
+    subgen._watch_folders((str(share),))
+    _wait_for(lambda: len(_retry_threads()) == 1)
+    subgen.stop_watching()
+    _wait_for(lambda: not _retry_threads())
+    assert not subgen._retrying_roots
+    subgen._watcher_stopped = False
+    share.mkdir()
+    time.sleep(TEST_POLL_SECONDS * 8)
+    assert not subgen._watched_roots
+
+
+def test_inotify_budget_is_released_when_a_root_moves_to_polling(watcher, monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    caplog.set_level(logging.INFO)
+    roots = [tmp_path / "one", tmp_path / "two"]
+    for root in roots:
+        for i in range(3):
+            (root / f"season {i}").mkdir(parents=True)
+    limit_file = tmp_path / "max_user_watches"
+    limit_file.write_text("12\n")  # half is 6; each root has 4 folders
+    monkeypatch.setattr(subgen, "_INOTIFY_LIMIT_FILE", limit_file)
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "ext4")])
+
+    subgen._watch_folders((str(roots[0]),))
+    assert subgen._inotify_folders == 4
+    subgen._move_to_polling(str(roots[0]))  # as when it outgrows the limit
+    assert subgen._inotify_folders == 0
+
+    subgen._watch_folders((str(roots[1]),))
+    assert f"Watching for new files in {roots[1]} (events, ext4)" in caplog.messages
+
+
 @pytest.mark.parametrize("failing", ["root", "subfolder"])
 @pytest.mark.parametrize("error", [FileNotFoundError(errno.ENOENT, "gone"), OSError(errno.ESTALE, "stale"),
                                    RuntimeError("unexpected")], ids=["ENOENT", "ESTALE", "unexpected"])
@@ -1357,3 +1457,14 @@ def test_folder_scanner_follows_another_link_when_the_scanned_one_is_removed(wat
     time.sleep(TEST_POLL_SECONDS * 10)
     (target / "e02.mkv").write_bytes(b"media")
     _wait_for(lambda: os.path.join(other, "e02.mkv") in admitted, timeout=TEST_SETTLE_SECONDS + 5)
+
+
+def test_missing_batch_folder_is_not_retried(watcher, monkeypatch, tmp_path, caplog):
+    # Like a /batch request for a path that doesn't exist: not in TRANSCRIBE_FOLDERS.
+    monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path / "configured"))
+    missing = tmp_path / "typo"
+    assert subgen._watch_folders((str(missing),)) == [str(missing)]
+    assert f"Cannot watch {missing}: is not a folder" in caplog.text
+    assert "Trying again in the background" not in caplog.text
+    assert not subgen._retrying_roots
+    assert not any(t.name == "watcher-retry" for t in threading.enumerate())

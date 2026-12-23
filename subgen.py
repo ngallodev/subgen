@@ -4614,6 +4614,9 @@ _MOUNTS_FILE = "/proc/self/mounts"
 _INOTIFY_LIMIT_FILE = "/proc/sys/fs/inotify/max_user_watches"
 _inotify_folders = 0  # folders of the roots already chosen for events; reset by stop_watching()
 _event_watches = {}  # events root -> its watchdog watch; reset by stop_watching()
+_inotify_charges = {}  # events root -> folders it added to _inotify_folders; reset by stop_watching()
+_retrying_roots = {}  # root that could not be watched -> stop event of its retry thread; reset by stop_watching()
+_retry_stop = threading.Event()  # set by stop_watching(), which then replaces it for later retries
 _unwatched_folders = {}  # events root -> folders watchdog could not add an inotify watch for
 # Use events only on known local filesystems. Other mounts can miss remote changes.
 _LOCAL_FILESYSTEMS = frozenset({
@@ -5194,6 +5197,7 @@ def _poll_instead(root):
 
 def _move_to_polling(root):
     """Start polling an events root, then drop its events watch. Raises if polling can't start."""
+    global _inotify_folders
     with _watcher_start_lock:
         with _watcher_lock:
             watch, observer = _event_watches.get(root), _event_observer
@@ -5207,6 +5211,7 @@ def _move_to_polling(root):
             logging.debug(f"Events watch for {root} was already gone", exc_info=True)
         with _watcher_lock:
             _event_watches.pop(root, None)
+            _inotify_folders -= _inotify_charges.pop(root, 0)  # room for the roots added later
             folders = _unwatched_folders.pop(root, set())
         # Files written to those folders before the scanner listed them were never reported. One
         # reported twice (nested folders, or seen by the scanner too) is merged by the settle worker.
@@ -5218,21 +5223,51 @@ def _move_to_polling(root):
         logging.info(f"Watching for new files in {root} (polling, inotify watch limit reached)")
 
 
-def _watch_folders(paths):
-    """Start the needed process-wide observers and add new folder roots."""
+def _retry_unwatched_root(path, stop):
+    """Keep trying to watch a root that could not be watched at startup, such as a share that is not
+    mounted yet, backing off like _poll_instead. Scans its existing files once it is watched."""
+    delay = WATCH_POLL_SECONDS
+    try:
+        while not stop.wait(delay):
+            if not _watch_folders((path,), retrying=True):
+                break
+            delay = min(delay * 2, _REPOLL_MAX_SECONDS)
+        else:
+            return  # stop_watching()
+    finally:
+        with _watcher_lock:
+            if _retrying_roots.get(path) is stop:
+                del _retrying_roots[path]
+    with _watcher_lock:
+        if stop.is_set() or path not in _watched_roots:
+            return
+    # Nothing scanned it at startup. This runs outside _watcher_start_lock because the scan ends
+    # with _watch_folders(), which finds the root already watched.
+    if not skip_startup_scan:
+        try:
+            transcribe_existing(path)
+        except Exception:
+            logging.exception(f"Scanning {path} after it became watchable failed")
+
+
+def _watch_folders(paths, retrying=False):
+    """Start the needed process-wide observers and add new folder roots. Returns the roots that
+    could not be watched; those in TRANSCRIBE_FOLDERS are retried in the background."""
     global _settle_worker, _admit_jobs, _admit_threads, _inotify_folders
     # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
     # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
     # _watcher_lock is only held for the bookkeeping so stop_watching() never waits on a snapshot.
+    failed = []
     with _watcher_start_lock:
         mode = None
         for path in paths:
-            if not os.path.isdir(path):
-                continue
             path = os.path.abspath(path)
+            if not os.path.isdir(path):
+                failed.append((path, "is not a folder"))
+                continue
             with _watcher_lock:
                 if _watcher_stopped:
-                    return
+                    return []
                 if any(_within_watch_root(path, root) for root in _watched_roots):
                     continue
                 if _settle_worker is None:
@@ -5257,8 +5292,9 @@ def _watch_folders(paths):
             if use_events:
                 try:
                     if not _schedule_watch(path, True):
-                        return
+                        return []
                     _inotify_folders += folders  # charged only once the watch exists
+                    _inotify_charges[path] = folders
                 except (OSError, RuntimeError) as e:
                     limit = {errno.ENOSPC: "fs.inotify.max_user_watches",
                              errno.EMFILE: "fs.inotify.max_user_instances"}.get(getattr(e, "errno", None))
@@ -5270,20 +5306,43 @@ def _watch_folders(paths):
                 # A root that vanished must not leave the roots after it unwatched.
                 try:
                     if not _schedule_watch(path, False):
-                        return
+                        return []
                 except (OSError, RuntimeError) as e:
-                    logging.warning(f"Cannot watch {path}: {e}")
+                    failed.append((path, str(e)))
                     continue
             backend = "events" if use_events else "polling"
             logging.info(f"Watching for new files in {path} ({backend}, {reason})")
+    # Only configured roots are retried: a /batch request for a path that doesn't exist must not
+    # leave a thread behind that watches the path if it ever appears.
+    configured = {os.path.abspath(p) for p in transcribe_folders.split("|") if p} if transcribe_folders else set()
+    for path, why in failed:
+        if path not in configured:
+            if not retrying:
+                logging.warning(f"Cannot watch {path}: {why}")
+            continue
+        with _watcher_lock:
+            start = not retrying and not _watcher_stopped and path not in _retrying_roots
+            if start:
+                stop = _retrying_roots[path] = _retry_stop
+        if start:
+            logging.warning(f"Cannot watch {path}: {why}. Trying again in the background until it can be watched.")
+            threading.Thread(target=_retry_unwatched_root, args=(path, stop), daemon=True,
+                             name="watcher-retry").start()
+        else:
+            logging.debug(f"Cannot watch {path} yet: {why}")
+    return [path for path, _ in failed]
 
 
 def stop_watching():
     """Stop the process-wide observers and prevent them from restarting."""
     global _observer, _event_observer, _watcher_stopped, _settle_worker, _admit_jobs, _admit_threads
-    global _inotify_folders
+    global _inotify_folders, _retry_stop
     with _watcher_lock:
         _watcher_stopped = True
+        _retry_stop.set()
+        _retry_stop = threading.Event()
+        _retrying_roots.clear()
+        _inotify_charges.clear()
         observers = (_observer, _event_observer)
         worker = _settle_worker
         jobs, admit_threads = _admit_jobs, _admit_threads
