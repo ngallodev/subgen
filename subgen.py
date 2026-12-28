@@ -56,12 +56,14 @@ import json
 import logging
 import math
 import os
+import platform
 import queue
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -200,6 +202,10 @@ whisper_cpp_device = os.getenv('WHISPER_CPP_DEVICE', '').strip().lower()
 # Silero VAD model for whisper.cpp; auto-downloaded to MODEL_PATH when VAD_FILTER is on.
 whisper_cpp_vad_model = os.getenv('WHISPER_CPP_VAD_MODEL', '')
 vad_threshold = float(os.getenv('VAD_THRESHOLD', '0.5'))
+# Cohere Transcribe 2 for the languages it knows, run by CrispASR; Whisper does everything else. '' = off.
+cohere_model = os.getenv('COHERE_MODEL', '').strip()
+# A CrispASR binary to use instead of the build subgen downloads.
+crispasr_path = os.getenv('CRISPASR_PATH', '').strip()
 
 
 def resolve_transcribe_backend(requested: str, cli_path: str) -> str:
@@ -351,6 +357,7 @@ class TaskResult:
         self.result = None
         self.error = None
         self.done = Event()
+        self.waiters = 0  # requests waiting on it; changed under task_results_lock
     
     def set_result(self, result):
         self.result = result
@@ -365,9 +372,39 @@ class TaskResult:
         return self.done.wait(timeout)
 
 # Dictionary to store task results keyed by task_id
-# Entries are cleaned up in /asr endpoint finally block to prevent unbounded growth
+# An entry lives while a request waits on it: the last waiter to leave removes it.
 task_results = {}
 task_results_lock = Lock()
+
+
+def _join_result(task_id) -> TaskResult:
+    """Wait on task_id's result with any other request already waiting on it."""
+    with task_results_lock:
+        task_result = task_results.setdefault(task_id, TaskResult())
+        task_result.waiters += 1
+        return task_result
+
+
+def _leave_result(task_id, task_result: TaskResult):
+    """Stop waiting. The last waiter removes the entry, unless a newer one has replaced it."""
+    with task_results_lock:
+        task_result.waiters -= 1
+        if task_result.waiters == 0 and task_results.get(task_id) is task_result:
+            del task_results[task_id]
+
+
+def _publish_result(task_id, result=None, error=None):
+    """Give a finished job's result (or error) to the requests waiting on task_id now. Looked up
+    at the end, not when the job was queued, so a request that joined later still gets it. The lock
+    is held until it is set, so a waiter leaving and a new one joining can't swap the entry between."""
+    with task_results_lock:
+        task_result = task_results.get(task_id)
+        if task_result is None:
+            return
+        if error is not None:
+            task_result.set_error(error)
+        else:
+            task_result.set_result(result)
 
 # ============================================================================
 # HASH GENERATION FOR DEDUPLICATION
@@ -412,8 +449,8 @@ def _persist_record(item: dict):
         return None
     rec = {}
     for k, v in item.items():
-        if k == "audio_tracks":
-            continue  # re-probed when the job is queued again
+        if k == "audio_tracks" or k.endswith("_token"):
+            continue  # re-probed when the job is queued again; tokens are re-read from settings
         if k == "force_language":
             v = v.to_iso_639_1() if isinstance(v, LanguageCode) and v else None
         if v is None or isinstance(v, (str, int, float, bool)):
@@ -442,10 +479,13 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_now = threading.Event()
         self._persist_saved = threading.Condition(self._lock)
         self._persist_writer = None
-        # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
-        # that arrives first (watcher, HTTP request) saves the file with them still in it.
+        # Totals since start, for /status.
+        self._counts = dict.fromkeys(("admitted", "joined", "completed", "saves", "save_failures"), 0)
+        # Read the previous run's jobs now and keep them in _persisted until restore_queue() has
+        # handled each one, so a save before or during restore (watcher, HTTP request) keeps them.
+        # _persist_record also drops any token an older queue file still holds.
         self._saved = self._read_saved()
-        self._persisted = {r["path"]: dict(r) for r in self._saved}
+        self._persisted = {r["path"]: rec for r in self._saved if (rec := _persist_record(r))}
 
     def _read_saved(self) -> list:
         if not self._persist_path or not os.path.isfile(self._persist_path):
@@ -485,11 +525,13 @@ class DeduplicatedQueue(queue.PriorityQueue):
                     json.dump(records, f)
                 os.replace(tmp, self._persist_path)
                 with self._lock:
+                    self._counts["saves"] += 1
                     self._persist_saved_generation = generation
                     self._persist_warned = False
                     self._persist_saved.notify_all()
             except Exception as e:
                 with self._lock:
+                    self._counts["save_failures"] += 1
                     if not self._persist_warned:
                         logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
                         self._persist_warned = True
@@ -526,11 +568,14 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 self._seq += 1
                 super().put((priority, seq, item), block, timeout)
                 self._queued.add(task_id)
+                self._counts["admitted"] += 1
                 rec = _persist_record(item) if self._persist_path else None
                 if rec is not None:
                     self._persisted[task_id] = rec
                     self._schedule_save_locked()
                 return True
+            # Already queued or running: the caller joins that job.
+            self._counts["joined"] += 1
             return False
 
     def get(self, block=True, timeout=None):
@@ -542,25 +587,29 @@ class DeduplicatedQueue(queue.PriorityQueue):
             self._processing.add(task_id)
         return item
 
-    def mark_done(self, item):
+    def mark_done(self, item, keep_record=False):
+        """keep_record: a follow-up job for the same path (detect, then transcribe) is put next and
+        replaces the saved record, so the file is never left without either job."""
         with self._lock:
             task_id = item["path"]
             self._processing.discard(task_id)
-            if self._persisted.pop(task_id, None) is not None:
+            self._counts["completed"] += 1
+            if not keep_record and self._persisted.pop(task_id, None) is not None:
                 self._schedule_save_locked()
 
     def take_saved(self) -> list:
-        """Return the jobs saved by a previous run, once, and drop them from the queue file."""
+        """Return the jobs saved by a previous run, once. Each stays in the queue file until it is
+        queued again or dropped with drop_saved(), so a stop partway through restore keeps the rest."""
         with self._lock:
             saved, self._saved = self._saved, []
-            changed = False
-            for rec in saved:
-                task_id = rec["path"]
-                if task_id not in self._queued and task_id not in self._processing:
-                    changed |= self._persisted.pop(task_id, None) is not None
-            if changed:
-                self._schedule_save_locked()
         return saved
+
+    def drop_saved(self, task_id):
+        """Remove a saved job that wasn't queued again, unless a newer job for the path is active."""
+        with self._lock:
+            if task_id not in self._queued and task_id not in self._processing \
+                    and self._persisted.pop(task_id, None) is not None:
+                self._schedule_save_locked()
 
     def is_idle(self):
         # unfinished_tasks only drops at task_done(), so it also covers a job that get() has
@@ -568,10 +617,14 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self.mutex:
             return self.unfinished_tasks == 0
 
-    def is_active(self, task_id):
-        """Checks if a task_id is currently queued or processing."""
+    def is_active(self, task_id, joining=False):
+        """Checks if a task_id is currently queued or processing. joining=True counts a hit as a
+        join, for a caller that skips its own put() because the job already exists."""
         with self._lock:
-            return task_id in self._queued or task_id in self._processing
+            active = task_id in self._queued or task_id in self._processing
+            if active and joining:
+                self._counts["joined"] += 1
+            return active
 
     def get_queued_tasks(self):
         with self._lock:
@@ -580,6 +633,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
     def get_processing_tasks(self):
         with self._lock:
             return list(self._processing)
+
+    def counts(self):
+        with self._lock:
+            return dict(self._counts)
 
 # Start queue
 task_queue = DeduplicatedQueue(persist_path=queue_file)
@@ -644,7 +701,7 @@ def transcription_worker():
             logging.error(f"Error processing task: {e}", exc_info=True)
         finally:
             if task:
-                task_queue.mark_done(task)
+                task_queue.mark_done(task, keep_record=bool(next_task))
 
                 # Now that the detect task is removed from processing, it's safe to queue the transcription
                 if next_task:
@@ -783,6 +840,7 @@ class TranscriptionResult:
     segments: list = field(default_factory=list)  # list of {"start", "end", "text"}
     language: str = ""
     quality: dict = None  # whisper.cpp only: per-job summary from _quality_report()
+    model: str = ""       # set when the model isn't WHISPER_MODEL (Cohere Transcribe)
 
 _SENTENCE_END     = re.compile(r'[.!?][\'")\]]*$')
 _ABBREV           = re.compile(r'^(?:Mr|Mrs|Ms|Dr|Prof|St|Ave|vs|etc|Jr|Sr|Lt|Sgt|Cpl|Pfc|Pvt|Cpt|Col|Gen|Adm|Rev|Hon|Gov|Sen|Rep|Pres|Mt|Ft|Dept|Assoc|Corp|Inc|Ltd|Co|Bros|Blvd|Rd|Ln|Pkwy|Sq|Bldg|Apt|Ste|No|Vol|Fig|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.$', re.IGNORECASE)
@@ -1287,7 +1345,7 @@ def appendLine(result):
         result.segments.append({
             "start": last["start"] + TIME_OFFSET,
             "end":   last["end"]   + TIME_OFFSET,
-            "text":  f"Transcribed by whisperAI with {transcribe_backend} ({whisper_model}) on {date_time_str}",
+            "text":  f"Transcribed by whisperAI with {transcribe_backend} ({result.model or whisper_model}) on {date_time_str}",
         })
 
 @app.get("/plex")
@@ -1307,9 +1365,10 @@ def webui():
 @app.get("/status")
 def status():
     if transcribe_backend == 'whispercpp':
-        return {"version": f"Subgen {subgen_version}, whisper.cpp ({docker_status})"}
+        return {"version": f"Subgen {subgen_version}, whisper.cpp ({docker_status})", "queue": task_queue.counts()}
     import faster_whisper
-    return {"version": f"Subgen {subgen_version}, faster-whisper {faster_whisper.__version__} ({docker_status})"}
+    return {"version": f"Subgen {subgen_version}, faster-whisper {faster_whisper.__version__} ({docker_status})",
+            "queue": task_queue.counts()}
 
 @app.post("/tautulli")
 def receive_tautulli_webhook(
@@ -1490,6 +1549,7 @@ async def asr(
     waits for that task to complete and returns the same result.
     """
     task_id = None
+    task_result = None
     
     try:
         # Unknown values are tolerated rather than rejected (main returned an error for an unknown task).
@@ -1533,10 +1593,7 @@ async def asr(
             logging.info(f"Forcing detected language to {force_detected_language_to}")
         
         # Create result container for this task
-        with task_results_lock:
-            if task_id not in task_results:
-                task_results[task_id] = TaskResult()
-            task_result = task_results[task_id]
+        task_result = _join_result(task_id)
         
         # Queue the ASR task
         asr_task_data = {
@@ -1550,7 +1607,6 @@ async def asr(
             'encode': encode,
             'output': output,
             'word_timestamps': word_timestamps,
-            'result_container': task_result,
         }
         
         # Try to queue (returns False if already queued/processing)
@@ -1588,11 +1644,8 @@ async def asr(
         return {"status": "error", "message": f"Error: {str(e)}"}
     finally:
         await audio_file.close()
-        # Clean up task_results entry after task completes
-        with task_results_lock:
-            if task_id in task_results:
-                del task_results[task_id]
-                logging.debug(f"Cleaned up task_results entry for {task_id}")
+        if task_result is not None:
+            _leave_result(task_id, task_result)
 
 _OPENAI_MEDIA_TYPES = {
     "json": "application/json",
@@ -1614,6 +1667,7 @@ async def openai_transcriptions(
 ):
     """OpenAI-compatible transcription endpoint (/v1/audio/transcriptions)."""
     task_id = None
+    task_result = None
     valid_formats = {"json", "text", "srt", "vtt", "verbose_json"}
     if response_format not in valid_formats:
         return {"error": f"response_format must be one of {sorted(valid_formats)}"}
@@ -1630,10 +1684,7 @@ async def openai_transcriptions(
         if force_detected_language_to:
             final_language = force_detected_language_to.to_iso_639_1()
 
-        with task_results_lock:
-            if task_id not in task_results:
-                task_results[task_id] = TaskResult()
-            task_result = task_results[task_id]
+        task_result = _join_result(task_id)
 
         asr_task_data = {
             'path': task_id,
@@ -1645,7 +1696,6 @@ async def openai_transcriptions(
             'audio_content': file_content,
             'encode': True,
             'word_timestamps': response_format == 'verbose_json',
-            'result_container': task_result,
         }
 
         if task_queue.put(asr_task_data):
@@ -1668,9 +1718,8 @@ async def openai_transcriptions(
         return {"error": str(e)}
     finally:
         await file.close()
-        with task_results_lock:
-            if task_id and task_id in task_results:
-                del task_results[task_id]
+        if task_result is not None:
+            _leave_result(task_id, task_result)
 
 
 @app.post("/v1/audio/translations")
@@ -1683,6 +1732,7 @@ async def openai_translations(
 ):
     """OpenAI-compatible translation endpoint (/v1/audio/translations). Always translates to English."""
     task_id = None
+    task_result = None
     valid_formats = {"json", "text", "srt", "vtt", "verbose_json"}
     if response_format not in valid_formats:
         return {"error": f"response_format must be one of {sorted(valid_formats)}"}
@@ -1695,10 +1745,7 @@ async def openai_translations(
         audio_hash = generate_audio_hash(file_content, "translate", None)
         task_id = f"oai-{audio_hash}"
 
-        with task_results_lock:
-            if task_id not in task_results:
-                task_results[task_id] = TaskResult()
-            task_result = task_results[task_id]
+        task_result = _join_result(task_id)
 
         asr_task_data = {
             'path': task_id,
@@ -1710,7 +1757,6 @@ async def openai_translations(
             'audio_content': file_content,
             'encode': True,
             'word_timestamps': response_format == 'verbose_json',
-            'result_container': task_result,
         }
 
         if task_queue.put(asr_task_data):
@@ -1733,9 +1779,8 @@ async def openai_translations(
         return {"error": str(e)}
     finally:
         await file.close()
-        with task_results_lock:
-            if task_id and task_id in task_results:
-                del task_results[task_id]
+        if task_result is not None:
+            _leave_result(task_id, task_result)
 
 
 # ============================================================================
@@ -1948,7 +1993,6 @@ def asr_task_worker(task_data: dict) -> None:
     """
     result = None
     task_id = task_data.get('path', 'unknown')
-    result_container = task_data.get('result_container')
     
     try:
         task = task_data['task']
@@ -2011,13 +2055,11 @@ def asr_task_worker(task_data: dict) -> None:
         appendLine(result)
 
         # Hand the transcription to the waiting request(s); each formats it as it asked.
-        if result_container:
-            result_container.set_result(result)
+        _publish_result(task_id, result)
 
     except Exception as e:
         logging.error(f"Error processing ASR (ID: {task_id}): {e}", exc_info=True)
-        if result_container: 
-            result_container.set_error(str(e))
+        _publish_result(task_id, error=str(e))
     
     finally:
         delete_model()
@@ -2961,7 +3003,9 @@ def detect_language_whispercpp(wav_bytes: bytes) -> str:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-_SILENCE_RMS = 10 ** (-55 / 20)  # -55 dBFS: far below any dialogue, above digital silence and hiss
+# -70 dBFS. Quiet film mixes have real dialogue well below -55 dBFS: on 36 films and episodes a -55 cut
+# removed 62 lines that were really said, 27 of them in one film; -70 removed one, already mistimed.
+_SILENCE_RMS = 10 ** (-70 / 20)
 
 
 def _wav_duration(audio_bytes: bytes) -> float:
@@ -3013,8 +3057,288 @@ def _drop_silent_segments(segments: list, audio_bytes: bytes, display_name: str 
     return kept
 
 
+# ── Cohere Transcribe 2 (COHERE_MODEL) ───────────────────────────────────────
+# A transcription-only model for 14 languages, run by CrispASR (a whisper.cpp fork; whisper.cpp itself
+# doesn't support it). Whisper stays in charge of translation, language detection and every other
+# language, and takes over any job where Cohere fails.
+_COHERE_LANGUAGES = frozenset({'en', 'fr', 'de', 'it', 'es', 'pt', 'el', 'nl', 'pl', 'zh', 'ja', 'ko', 'vi', 'ar'})
+# WHISPER_MODEL-style name -> (GGUF file prefix, Hugging Face repo, pinned revision)
+_COHERE_MODELS = {
+    'cohere-transcribe-2': ('cohere-transcribe-2', 'cstr/cohere-transcribe-2.0-GGUF',
+                            '22225efed010d41d55c7b6e188111088fab07be4'),
+    'cohere-transcribe-2-nano': ('cohere-transcribe-2-nano', 'cstr/cohere-transcribe-2.0-nano-GGUF',
+                                 'e6ea048e799a67d0d41085ccb48d72f34a6aaecb'),
+}
+_COHERE_QUANTS = ('f16', 'q8_0', 'q6_k', 'q5_k', 'q5_0', 'q4_k')
+
+# CrispASR is downloaded on first use rather than shipped in every image. The checksums pin the exact files.
+_CRISPASR_VERSION = '0.8.61'
+_CRISPASR_URL = 'https://github.com/CrispStrobe/CrispASR/releases/download/v{version}/{name}.tar.gz'
+_CRISPASR_SHA256 = {
+    'crispasr-linux-x86_64-cuda':   '52f59ba938dffcf8283b050ab70e3c8825115ea0836395adce8754d528bb050d',
+    'crispasr-linux-x86_64-vulkan': '479b57c950200bd191a06682e1b08a46b99c21768c23bc0984a88ca9a20b33c3',
+    'crispasr-linux-x86_64':        'f1ada06d9b60820d5367df9b1b4f53aca3197000c2228821a9faa93cc8de474b',
+    'crispasr-linux-arm64':         'fb5bf3d8f1e7f31d6975a41fb6d03a27859d27018e195eee296d90b182ffa00c',
+}
+_COHERE_RETRY_SECONDS = 300  # after setup fails (no network, disk full), use Whisper for this long
+_cohere_setup_lock = Lock()
+_cohere_retry_at = 0.0
+_cohere_last_device = None
+_CRISPASR_DEVICE_RE = re.compile(r'cohere_v2: encoder .*backend (\S+)')
+
+
+def _is_arm64() -> bool:
+    return platform.machine().lower() in ('aarch64', 'arm64')
+
+
+def _cohere_model_file(name: str) -> tuple:
+    """(display name, GGUF file name, Hugging Face repo, revision) for a COHERE_MODEL value.
+
+    'auto' picks the 2B model with a GPU and the much smaller Nano on CPU. There is no GPU build of
+    CrispASR for arm64, so 'auto' is Nano there too."""
+    name = name.lower()
+    if name in ('auto', 'true', '1', 'yes', 'on'):
+        cpu = whisper_cpp_device == 'cpu' or os.getenv('GGML_BACKEND', '').lower() not in ('cuda', 'vulkan') or _is_arm64()
+        name = 'cohere-transcribe-2-nano' if cpu else 'cohere-transcribe-2'
+    base, quant = name, 'q8_0'
+    for q in _COHERE_QUANTS:
+        if name.endswith(f'-{q}'):
+            base, quant = name[:-len(q) - 1], q
+    if base not in _COHERE_MODELS:
+        raise ValueError(f"unknown COHERE_MODEL '{name}'. Use auto, {' or '.join(_COHERE_MODELS)}, optionally ending in "
+                         f"one of {', '.join('-' + q for q in _COHERE_QUANTS)}, or the path of a .gguf file")
+    prefix, repo, revision = _COHERE_MODELS[base]
+    return base, f'{prefix}-{quant}.gguf', repo, revision
+
+
+def _ensure_cohere_model() -> tuple:
+    """(display name, local path) of the Cohere model, downloading it if missing."""
+    if cohere_model.lower().endswith('.gguf'):
+        if not os.path.isfile(cohere_model):
+            raise FileNotFoundError(f"COHERE_MODEL file not found: {cohere_model}")
+        return os.path.splitext(os.path.basename(cohere_model))[0], cohere_model
+    name, filename, repo, revision = _cohere_model_file(cohere_model)
+    path = os.path.join(model_location, filename)
+    if not os.path.isfile(path):
+        os.makedirs(model_location, exist_ok=True)
+        logging.info(f"Cohere model not found at {path}; downloading {filename} from {repo} on HuggingFace...")
+        from huggingface_hub import hf_hub_download
+        path = hf_hub_download(repo_id=repo, filename=filename, revision=revision, local_dir=model_location)
+        logging.info(f"Cohere model downloaded to {path}")
+    return name, path
+
+
+def _crispasr_build() -> str:
+    """Name of the CrispASR release build for this machine, or '' when there is none."""
+    if not sys.platform.startswith('linux'):
+        return ''
+    if _is_arm64():
+        return 'crispasr-linux-arm64'
+    if platform.machine().lower() not in ('x86_64', 'amd64'):
+        return ''
+    backend = os.getenv('GGML_BACKEND', '').lower()
+    return f'crispasr-linux-x86_64-{backend}' if backend in ('cuda', 'vulkan') else 'crispasr-linux-x86_64'
+
+
+def _ensure_crispasr() -> str:
+    """Path to the crispasr binary: CRISPASR_PATH, one on PATH, or the pinned release build (downloaded once)."""
+    if crispasr_path or shutil.which('crispasr'):
+        found = shutil.which(crispasr_path or 'crispasr')
+        if not found:
+            raise FileNotFoundError(f"CRISPASR_PATH is not an executable file: {crispasr_path}")
+        return found
+    build = _crispasr_build()
+    if not build:
+        raise RuntimeError("there is no CrispASR download for this system; install CrispASR and set CRISPASR_PATH")
+    folder = os.path.join(model_location, f'{build}-{_CRISPASR_VERSION}')
+    binary = os.path.join(folder, 'crispasr')
+    if os.path.isfile(binary):
+        return binary
+
+    url = _CRISPASR_URL.format(version=_CRISPASR_VERSION, name=build)
+    logging.info(f"CrispASR {_CRISPASR_VERSION} (runs Cohere Transcribe) not found; downloading {url}")
+    os.makedirs(model_location, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix='.crispasr_', dir=model_location)  # same disk, so the final rename is atomic
+    try:
+        archive, digest = os.path.join(tmp, 'crispasr.tar.gz'), hashlib.sha256()
+        with requests.get(url, stream=True, timeout=60) as r, open(archive, 'wb') as f:
+            r.raise_for_status()
+            for chunk in r.iter_content(1 << 20):
+                digest.update(chunk)
+                f.write(chunk)
+        if digest.hexdigest() != _CRISPASR_SHA256[build]:
+            raise RuntimeError(f"checksum mismatch for {url}; not using the download")
+        with tarfile.open(archive) as tar:
+            tar.extractall(tmp, filter='data')
+        shutil.rmtree(folder, ignore_errors=True)  # a folder without the binary
+        os.rename(os.path.join(tmp, build), folder)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    logging.info(f"CrispASR installed in {folder}")
+    return binary
+
+
+def _cohere_setup():
+    """(crispasr path, model name, model path), or None while Cohere can't be set up."""
+    global _cohere_retry_at
+    with _cohere_setup_lock:
+        if time.monotonic() < _cohere_retry_at:
+            return None
+        try:
+            return (_ensure_crispasr(), *_ensure_cohere_model())
+        except Exception as e:
+            _cohere_retry_at = time.monotonic() + _COHERE_RETRY_SECONDS
+            logging.warning(f"Cohere Transcribe is not available ({e}). Using Whisper for the next "
+                            f"{_COHERE_RETRY_SECONDS // 60} minutes.")
+            return None
+
+
+def _detection_clip(audio_bytes: bytes) -> bytes:
+    """The part of a WAV to detect the language on (DETECT_LANGUAGE_OFFSET/LENGTH); other formats unchanged."""
+    if audio_bytes[:4] != b'RIFF':
+        return audio_bytes
+    try:
+        with wave.open(io.BytesIO(audio_bytes)) as wf:
+            rate, frame = wf.getframerate(), wf.getnchannels() * wf.getsampwidth()
+            pcm, params = wf.readframes(wf.getnframes()), wf.getparams()
+        length = detect_language_length * rate * frame
+        start = min(int(detect_language_offset) * rate * frame, max(0, len(pcm) - length))
+        out = io.BytesIO()
+        with wave.open(out, 'wb') as wf:
+            wf.setparams(params)
+            wf.writeframes(pcm[start:start + length])
+        return out.getvalue()
+    except Exception as e:
+        logging.debug(f"Could not cut a language detection clip ({e}); using the whole file")
+        return audio_bytes
+
+
+def _cohere_words(data: dict) -> list:
+    """Word dicts for split_segments() from CrispASR's full JSON."""
+    words = []
+    for seg in data.get('transcription', []):
+        for w in seg.get('words') or []:
+            text = w.get('text', '').strip()
+            if text:
+                start, end = w['offsets']['from'] / 1000.0, w['offsets']['to'] / 1000.0
+                words.append({'word': text, 'start': start, 'end': min(max(end, start), start + max_segment_secs)})
+    return words
+
+
+_CJK_SENTENCE_END = re.compile(r'[。！？!?…][」』）)"”]*$')
+_CJK_SOFT_BREAK = re.compile(r'[、，,；;：:]$')
+
+
+def _split_unspaced(words: list) -> list:
+    """Cues for Chinese and Japanese, where the words are single characters or short pieces and are written
+    without spaces. A line is half as many characters as MAX_LINE_LENGTH, since each is twice as wide."""
+    line = max(8, max_line_length // 2)
+
+    def text(ws):
+        return ''.join(w['word'] for w in ws)
+
+    def soft_cut(ws, limit):
+        """Words to put before a cut: up to the last comma in the second half of the limit, else all that fit."""
+        length = fit = best = 0
+        for i, w in enumerate(ws, 1):
+            length += len(w['word'])
+            if length > limit:
+                break
+            fit = i
+            if _CJK_SOFT_BREAK.search(w['word']) and length >= limit // 2:
+                best = i
+        return best or max(fit, 1)
+
+    units, cur = [], []
+    for w in words:
+        if cur and (w['start'] - cur[-1]['end'] >= gap_split_secs or w['start'] - cur[0]['start'] >= max_segment_secs):
+            units.append(cur)
+            cur = []
+        cur.append(w)
+        if _CJK_SENTENCE_END.search(w['word']):
+            units.append(cur)
+            cur = []
+    if cur:
+        units.append(cur)
+
+    segments = []
+    for unit in units:
+        while unit:
+            n = len(unit) if len(text(unit)) <= 2 * line else soft_cut(unit, 2 * line)
+            piece, unit = unit[:n], unit[n:]
+            body = text(piece)
+            if len(body) > line:
+                i = soft_cut(piece, line)
+                body = f"{text(piece[:i])}\n{text(piece[i:])}"
+            segments.append({'start': piece[0]['start'], 'end': min(piece[-1]['end'], piece[0]['start'] + max_segment_secs),
+                             'text': body})
+    _extend_short_cues(segments)
+    return segments
+
+
+def _run_crispasr(cli: str, model_path: str, audio_path: str, output_prefix: str, language: str, timeout: int) -> dict:
+    """Run CrispASR on one file and return its full JSON."""
+    global _cohere_last_device
+    cmd = [cli, '-m', model_path, '-f', audio_path, '-of', output_prefix, '-ojf', '-l', language,
+           '-t', str(whispercpp_threads())] + _whispercpp_device_args()
+    # Its libraries have the same names as whisper.cpp's, which ldconfig would find first.
+    folder = os.path.dirname(os.path.realpath(cli))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(p for p in (folder, os.getenv('LD_LIBRARY_PATH', '')) if p))
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=timeout, env=env)
+    match = _CRISPASR_DEVICE_RE.search(proc.stderr or '')
+    if match and match.group(1) != _cohere_last_device:
+        _cohere_last_device = match.group(1)
+        logging.info(f"Cohere Transcribe is running on {_cohere_last_device}")
+    if proc.returncode != 0:
+        raise RuntimeError(f"crispasr exited {proc.returncode}: {(proc.stderr or '').strip()[-500:]}")
+    with open(output_prefix + '.json', encoding='utf-8', errors='replace') as f:
+        return json.load(f)
+
+
+def _try_cohere(audio_bytes: bytes, task: str, language: str, display_name: str) -> tuple:
+    """(TranscriptionResult or None, language). None means Whisper should do this job: Cohere is off, doesn't
+    know the language, can't translate, or failed. The language comes back so it isn't detected twice."""
+    if not cohere_model or task != 'transcribe' or (language and language not in _COHERE_LANGUAGES):
+        return None, language
+    setup = _cohere_setup()
+    if setup is None:
+        return None, language
+    cli, name, model_path = setup
+    tmp_dir = tempfile.mkdtemp(prefix='subgen_cohere_')
+    try:
+        if not language:
+            # Cohere can guess the language but doesn't say which one it heard
+            language = detect_language_whispercpp(_detection_clip(audio_bytes))
+            logging.info(f"Detected language '{language}' for {display_name}")
+            if language not in _COHERE_LANGUAGES:
+                return None, language
+        audio_path = os.path.join(tmp_dir, 'audio.wav')
+        with open(audio_path, 'wb') as f:
+            f.write(audio_bytes)
+        logging.info(f"Cohere Transcribe: transcribing {display_name} with {name}")
+        data = _run_crispasr(cli, model_path, audio_path, os.path.join(tmp_dir, 'out'), language, max(asr_timeout, 3600))
+        words = _cohere_words(data)
+        if not words and any(seg.get('text', '').strip() for seg in data.get('transcription', [])):
+            raise RuntimeError("crispasr returned text without word times")
+        segments = _split_unspaced(words) if language in ('zh', 'ja') else split_segments(words, display_name)
+        # None of Whisper's other checks: Cohere stays quiet over silence and music
+        quality = _quality_report(segments, _wav_duration(audio_bytes), {}, display_name)
+        for seg in segments:
+            seg.pop('p', None)
+        return TranscriptionResult(segments=segments, language=language, quality=quality, model=name), language
+    except Exception as e:
+        logging.warning(f"Cohere Transcribe failed for {display_name} ({e}); using Whisper instead")
+        return None, language
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display_name: str) -> "TranscriptionResult":
     """Transcribe via whisper.cpp CLI subprocess. Returns a TranscriptionResult."""
+    cohere_result, language = _try_cohere(audio_bytes, task, language, display_name)
+    if cohere_result is not None:
+        return cohere_result
+
     model_path = _ensure_whispercpp_model()
 
     tmp_dir = tempfile.mkdtemp(prefix='subgen_wcp_')
@@ -3449,9 +3773,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
 
         if not result.segments:
             logging.info(f"No speech found in {display_name}; no subtitle written.")
-            with task_results_lock:
-                if file_path in task_results:
-                    task_results[file_path].set_result(result)
+            _publish_result(file_path, result)
             return
 
         appendLine(result)
@@ -3471,16 +3793,12 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
         send_completion_webhook(file_path, subtitle_file_path, output_language, transcription_type)
 
         # Provide the generated subtitle result to any waiting ASR endpoint requests
-        with task_results_lock:
-            if file_path in task_results:
-                task_results[file_path].set_result(result)
+        _publish_result(file_path, result)
 
     except Exception as e:
         logging.error(f"Error processing or transcribing {file_path} in {force_language}: {e}")
         # FIX: Inform waiting ASR endpoint requests of the error so they don't hang
-        with task_results_lock:
-            if file_path in task_results:
-                task_results[file_path].set_error(str(e))
+        _publish_result(file_path, error=str(e))
 
     finally:
         delete_model()
@@ -4006,7 +4324,7 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
     global task_queue
 
     # Check if this file is already in the queue or being processed
-    if task_queue.is_active(file_path):
+    if task_queue.is_active(file_path, joining=True):
         logging.debug(f"Ignored: {os.path.basename(file_path)} is already queued or processing.")
         return False
 
@@ -4049,11 +4367,17 @@ def restore_queue() -> int:
         rec.pop("type", None)
         ttype = rec.pop("transcribe_or_translate", None) or transcribe_or_translate
         lang = LanguageCode.from_string(rec.pop("force_language", None) or "")
+        # Tokens aren't saved: use the current settings, as a new webhook job would.
+        for server, token in (("plex", plextoken), ("jellyfin", jellyfintoken)):
+            if f"{server}_item_id" in rec:
+                rec[f"{server}_token"] = token
         try:
             if os.path.isfile(path) and gen_subtitles_queue(path, ttype, lang, **rec):
                 queued += 1
+                continue
         except Exception as e:
             logging.warning(f"Couldn't restore queued job {path}: {e}")
+        task_queue.drop_saved(path)
     if saved:
         logging.info(f"Restored {queued} of {len(saved)} queued file(s) from the last run")
     return queued
@@ -5669,6 +5993,13 @@ if __name__ == "__main__":
         cli = shutil.which(whisper_cli_path) or whisper_cli_path
         reason = "auto: whisper-cli found" if os.getenv('TRANSCRIBE_BACKEND', 'auto').strip().lower() in ('', 'auto') else "TRANSCRIBE_BACKEND"
         logging.info(f"Backend: whisper.cpp ({reason}, {cli}), GPU: {whisper_cpp_device or 'auto'}, Model: {whisper_cpp_model or whisper_model}")
+        if cohere_model:
+            try:
+                name = os.path.basename(cohere_model) if cohere_model.lower().endswith('.gguf') else _cohere_model_file(cohere_model)[1]
+                logging.info(f"COHERE_MODEL: {name} transcribes {', '.join(sorted(_COHERE_LANGUAGES))}; "
+                             "Whisper does the other languages, language detection and translation")
+            except ValueError as e:
+                logging.warning(f"COHERE_MODEL is ignored: {e}")
         if whisper_cpp_server and _whisper_server_binary():
             keep = "kept loaded" if not clear_vram_on_complete else f"unloaded after {model_cleanup_delay}s idle (CLEAR_VRAM_ON_COMPLETE)"
             logging.info(f"WHISPER_CPP_SERVER: model loaded once in whisper-server ({_whisper_server_binary()}), {keep}")
