@@ -36,10 +36,13 @@ pipeline {
           }
           if (params.GIT_REF?.trim() && !(params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET in ['main', 'dev'])) {
             env.BUILD_REF = params.GIT_REF.trim()
+          } else if (params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET in ['main', 'dev']) {
+            env.BUILD_REF = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
           } else {
-            env.BUILD_REF = env.CHANGE_BRANCH ?: env.BRANCH_NAME ?: env.GIT_BRANCH?.replaceFirst('^origin/', '') ?: sh(script: 'git branch --show-current', returnStdout: true).trim()
+            def sourceRef = env.GIT_BRANCH ?: sh(script: 'git symbolic-ref --short HEAD || git rev-parse --short HEAD', returnStdout: true).trim()
+            env.BUILD_REF = sourceRef.replaceFirst('^(refs/remotes/)?origin/', '')
           }
-          if (!env.BUILD_REF) env.BUILD_REF = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+          echo "Jenkins source ref: ${env.BUILD_REF}"
           if (params.PR_SHA?.trim()) {
             def checkedOut = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
             if (checkedOut != params.PR_SHA.trim()) error("PR head moved: expected ${params.PR_SHA}, got ${checkedOut}")
@@ -70,6 +73,17 @@ pipeline {
         catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
           deleteDir()
           unstash 'subgen-source'
+          script {
+            def ffmpegBin = powershell(returnStdout: true, script: '''
+              $ErrorActionPreference = 'Stop'
+              Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile 'ffmpeg-portable.zip'
+              Expand-Archive -Path 'ffmpeg-portable.zip' -DestinationPath 'ffmpeg-portable' -Force
+              $exe = Get-ChildItem 'ffmpeg-portable' -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1
+              if (-not $exe) { throw 'ffmpeg.exe not found in portable archive' }
+              $exe.DirectoryName
+            ''').trim()
+            env.PATH = "${ffmpegBin};${env.PATH}"
+          }
           bat 'where ffmpeg'
           bat 'py -3.11 -m venv .venv-win'
           bat '.venv-win\\Scripts\\python -m pip install -r requirements-test.txt'
@@ -78,7 +92,7 @@ pipeline {
       }
     }
     stage('Docker image builds') {
-      when { expression { env.BUILD_REF in ['main', 'dev'] && !env.CHANGE_ID } }
+      when { expression { env.BUILD_REF in ['main', 'dev'] } }
       agent { label 'built-in' }
       steps {
         catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') { sh '''
@@ -207,7 +221,7 @@ pipeline {
     }
     stage('Publish Docker Hub images') {
       agent { label 'built-in' }
-      when { expression { params.PUBLISH_IMAGES && env.BUILD_REF in ['main', 'dev'] && !env.CHANGE_ID } }
+      when { expression { params.PUBLISH_IMAGES && env.BUILD_REF in ['main', 'dev'] } }
       steps {
         withCredentials([usernamePassword(credentialsId: 'dockerhub', usernameVariable: 'DOCKERHUB_USER', passwordVariable: 'DOCKERHUB_TOKEN')]) {
           sh '''
