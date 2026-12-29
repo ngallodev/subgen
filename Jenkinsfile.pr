@@ -11,7 +11,7 @@ pipeline {
           def current = sh(script: '''python3 - <<'PY'
 import json
 prs = json.load(open("open-prs.json", encoding="utf-8"))
-pr_refs = {p["head"]["ref"] for p in prs if p["base"]["ref"] in ("main", "dev") and p["head"].get("repo") and p["head"]["repo"].get("full_name") == "ngallodev/subgen"}
+pr_refs = {p["head"]["ref"] for p in prs if p["base"]["ref"] in ("main", "dev")}
 for branch in json.load(open("branches.json", encoding="utf-8")):
     name = branch["name"]
     if name not in ("main", "dev") and name not in pr_refs:
