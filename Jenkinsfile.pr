@@ -3,33 +3,48 @@ pipeline {
   options { disableConcurrentBuilds(); buildDiscarder(logRotator(numToKeepStr: '30')) }
   triggers { cron('H/5 * * * *') }
   stages {
-    stage('Scan open pull requests') {
+    stage('Scan branches and open pull requests') {
       steps {
+        sh 'curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/ngallodev/subgen/branches?per_page=100" -o branches.json'
         sh 'curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/ngallodev/subgen/pulls?state=open&per_page=100" -o open-prs.json'
         script {
           def current = sh(script: '''python3 - <<'PY'
 import json
-for pr in json.load(open("open-prs.json", encoding="utf-8")):
+prs = json.load(open("open-prs.json", encoding="utf-8"))
+pr_refs = {p["head"]["ref"] for p in prs if p["base"]["ref"] in ("main", "dev") and p["head"].get("repo") and p["head"]["repo"].get("full_name") == "ngallodev/subgen"}
+for branch in json.load(open("branches.json", encoding="utf-8")):
+    name = branch["name"]
+    if name not in ("main", "dev") and name not in pr_refs:
+        print("branch:" + name, branch["commit"]["sha"], "-")
+for pr in prs:
     target = pr["base"]["ref"]
     if target in ("main", "dev"):
-        print(pr["number"], pr["head"]["sha"], target)
+        print("pr:" + str(pr["number"]), pr["head"]["sha"], target)
 PY''', returnStdout: true).trim().readLines()
-          if (!fileExists('pr-state.txt')) {
-            writeFile file: 'pr-state.txt', text: current.join('\n') + '\n'
-            echo "Recorded ${current.size()} existing PR heads as the initial poll baseline."
+          def stateFile = 'branch-pr-state.txt'
+          def oldState = fileExists(stateFile) ? readFile(stateFile).readLines() : []
+          if (!oldState || !oldState.every { it.startsWith('branch:') || it.startsWith('pr:') }) {
+            writeFile file: stateFile, text: current.join('\n') + '\n'
+            echo "Recorded ${current.size()} current branch/PR heads as the initial poll baseline."
           } else {
-            def seen = readFile('pr-state.txt').readLines() as Set
+            def seen = oldState as Set
             def changed = current.findAll { !seen.contains(it) }
             changed.each { row ->
               def values = row.split(' ')
-              def number = values[0]
+              def key = values[0]
               def sha = values[1]
               def target = values[2]
-              build job: target == 'dev' ? 'subgen-local-dev' : 'subgen-local', wait: false,
-                parameters: [string(name: 'GIT_REF', value: number), string(name: 'PR_TARGET', value: target), string(name: 'PR_SHA', value: sha)]
+              def isPr = key.startsWith('pr:')
+              def ref = isPr ? key.substring(3) : key.substring(7)
+              def job = isPr && target == 'dev' ? 'subgen-local-dev' : 'subgen-local'
+              build job: job, wait: false, parameters: [
+                string(name: 'GIT_REF', value: ref),
+                string(name: 'PR_TARGET', value: isPr ? target : ''),
+                string(name: 'PR_SHA', value: sha)
+              ]
             }
-            writeFile file: 'pr-state.txt', text: current.join('\n') + '\n'
-            echo "Queued ${changed.size()} changed PR head(s)."
+            writeFile file: stateFile, text: current.join('\n') + '\n'
+            echo "Queued ${changed.size()} changed branch/PR head(s)."
           }
         }
       }
