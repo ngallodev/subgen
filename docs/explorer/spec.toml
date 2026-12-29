@@ -1,0 +1,114 @@
+# Hand-written input to tools/build_explorer.py. Facts that exist in the code
+# (line numbers, defaults, setting names) are extracted, never written here.
+
+# Where source links on the page point: <repo_url>/blob/<ref>/subgen.py#L<line>. Nothing is read from git.
+[page]
+repo_url = "https://github.com/McCloudS/subgen"
+ref = "dev"
+
+# os.getenv / os.environ uses in subgen.py that are not user settings.
+# Key: "<enclosing function or <module>>:<first argument>" for a use the extractor cannot read as a setting,
+# or a bare env name for a variable that is read but is not a Subgen setting. Value: why, taken from the code.
+[settings.ignore]
+"LD_LIBRARY_PATH" = "system library path that Subgen prepends to for the CrispASR child process (_crispasr_env); not a Subgen setting"
+"_crispasr_env:os.environ" = "copied into the CrispASR child process environment with LD_LIBRARY_PATH extended; the values are not read as settings"
+"get_env_with_fallback:new_name" = "helper body: reads whichever names its callers pass; every caller is extracted as its own setting"
+"get_env_with_fallback:old_name" = "helper body: reads the legacy name its callers pass; every caller is extracted with that name as the legacy alias"
+"<module>:removed" = "loop over the removed stable-ts options CUSTOM_REGROUP and WORD_LEVEL_HIGHLIGHT; it only logs a warning if one is still set"
+"<module>:KMP_DUPLICATE_LIB_OK" = "written, not read: the startup block sets it to TRUE before uvicorn.run"
+
+# Settings whose code default is an example value that the README documents as unset. The README comparison
+# skips them. Key: setting name. Value: why. An entry that matches no setting is reported.
+[readme.placeholder_defaults]
+PLEX_SERVER = "example URL in the code; the README documents it as unset"
+PLEX_TOKEN = "placeholder string in the code; the README documents it as unset"
+JELLYFIN_SERVER = "example URL in the code; the README documents it as unset"
+JELLYFIN_TOKEN = "placeholder string in the code; the README documents it as unset"
+
+# One entry per numbered block of should_skip_file. The fingerprint is a hash of the block's code plus the bodies of the
+# subgen.py functions it calls, followed transitively (formatting, comments and docstrings do not change it). It guards
+# the `explain` text: when it differs from the code, the build fails until the code (and the helpers named in the
+# finding) has been re-read and `explain` updated if needed. Only after that is the fingerprint updated here.
+# `explain` is plain text shown on the page. `group = true` marks a numbered comment that only heads a group of checks.
+# `never_skips = true` marks a check that only looks something up and has no `return True`.
+[[skip_check]]
+id = "1"
+fingerprint = "sha256:af6f31c3ad1f03d1c402a194f1ddcfff88cd3c11f3c364ddae1ff3afb8bcbd4b"
+explain = "Only for audio files such as .mp3. If LRC_FOR_AUDIO_FILES is on and a .lrc file with the same name already sits next to the file, it is skipped. Video files never match."
+
+[[skip_check]]
+id = "2"
+fingerprint = "sha256:cb8f6271cc7219c8a2eec09281de8e7459a1fd50dca889396edc8c6e366ffbab"
+explain = "Runs only when no audio language could be worked out (no language in the stream tags, no forced language, no default track). Two separate switches can skip the file: SKIP_UNKNOWN_LANGUAGE, and SKIP_IF_NO_LANGUAGE_BUT_SUBTITLES_EXIST when the file has embedded subtitles. Forced subtitle streams are ignored here unless IGNORE_FORCED_SUBTITLES is off."
+
+[[skip_check]]
+id = "3"
+never_skips = true
+fingerprint = "sha256:9070f8cbc3aebd70c63468d6ed5dea9a24fcd739eef095867f36380675d04e76"
+explain = "Looks up the languages of the audio tracks for checks 3a and 3b. It never skips a file."
+
+[[skip_check]]
+id = "3a"
+fingerprint = "sha256:ac6ea34dffaaa4b8dd68c7d5c3e48d5e138fee1123f51d3e1abfebc9789ec1f4"
+explain = "With LIMIT_TO_PREFERRED_AUDIO_LANGUAGE on, the file is skipped when none of its audio tracks is in PREFERRED_AUDIO_LANGUAGES."
+
+[[skip_check]]
+id = "3b"
+fingerprint = "sha256:5a901bb31bca5e190b0f2e4a29c0644b07df8de1dd28665cead5b2afd1d20573"
+explain = "The file is skipped when any audio track is in SKIP_IF_AUDIO_LANGUAGES, even if another track is in a language you want."
+
+[[skip_check]]
+id = "4"
+fingerprint = "sha256:34ca36c38dd22b7f46671c6da7d823010dc6089145083da8bfc651576a17337e"
+explain = "The most common reason, implemented by _target_subtitle_exists (the worker runs the same function again when the job is dequeued). With SKIP_IF_TARGET_SUBTITLES_EXIST on (the default), the file is skipped if a subtitle already exists in the language that would be transcribed: embedded in the file, or a sidecar file (or one folder level down, such as Subs/) whose name starts with the video's name and carries the language as a dot-separated part. If SUBTITLE_LANGUAGE_NAME is set, a sidecar in that name also counts. Last, the exact file subgen would write is looked for. SKIP_ONLY_SUBGEN_SUBTITLES narrows this to files with a .subgen part and ignores embedded streams. When translating, the target language is always English."
+
+[[skip_check]]
+id = "5"
+group = true
+
+[[skip_check]]
+id = "5a"
+fingerprint = "sha256:304353b62a0497e910a8e03879e9ce9672200ca0bf5de3030e716a827963a303"
+explain = "Skips when an embedded subtitle stream is in the language named by SKIP_IF_INTERNAL_SUBTITLES_LANGUAGE, whatever the audio language is."
+
+[[skip_check]]
+id = "5b"
+fingerprint = "sha256:b60016fb04619a86eb0f2c2f06d8792d27147f2a51fb5c904c29ced4ef1c2142"
+explain = "Skips when any embedded subtitle stream is in SKIP_SUBTITLE_LANGUAGES."
+
+[[skip_check]]
+id = "6"
+fingerprint = "sha256:f5340c074248425e8b8625346b7aa3d6ba9a18df44264a082c3e3d574c74c04f"
+explain = "With SKIP_IF_EXTERNAL_SUBTITLES_EXIST on and a valid SUBTITLE_LANGUAGE_NAME, skips when a sidecar subtitle in that language exists. It only adds something when SKIP_IF_TARGET_SUBTITLES_EXIST is off, because check 4 already looks for the same file otherwise."
+
+# Plain-text explanations of the admission gates of gen_subtitles_queue, shown on the page. Ids are the extracted gate ids.
+[[gate]]
+id = "task_queue.is_active"
+fingerprint = "sha256:2bf6d91a5566af8399f29ac4563e468ad0e290c9762a0eca854b75d41cbdfb65"
+explain = "A path that is already queued or being processed is ignored, so a webhook and a scan firing for the same file do not queue it twice."
+
+[[gate]]
+id = "has_audio"
+fingerprint = "sha256:8f983fcc6c8f2143670d377fa9966a20143c09725e02e8af23270ca81c5e950a"
+explain = "The path must be a file with a known video or audio extension, and ffprobe must find an audio stream with a usable codec. Folders, other file types and files without audio never reach the skip checks."
+
+[[gate]]
+id = "choose_transcribe_language"
+fingerprint = "sha256:6a15657b03e93c965abe0c7b094c60acdca1e9549bc0e33da91d5c510616a1eb"
+explain = "Picks the language the skip checks and the transcription use: a language forced by the request, then FORCE_DETECTED_LANGUAGE_TO, then the first PREFERRED_AUDIO_LANGUAGES entry that has a track, then the default audio track. If none applies the language is unknown."
+
+[[gate]]
+id = "should_skip_file"
+fingerprint = "sha256:49efde4bff6da1f1803526f1f16c4bd116d6fd457aa408d84eed6beaea473ac8"
+explain = "Runs the skip checks below in order. The first one that fires skips the file."
+
+[[gate]]
+id = "detect_language"
+fingerprint = "sha256:3ea911a5ad902f89e6fc75d943e97a8a478c216779e5b2c6b939d8704a5e4b26"
+explain = "If the language is still unknown and SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE is on, a language detection task is queued first. Otherwise the file is queued for transcription."
+
+# The recheck a worker runs when it takes a job off the queue (_planned_subtitle_exists), shown after the queue.
+[[recheck]]
+id = "_planned_subtitle_exists"
+fingerprint = "sha256:b0c00d6464a2de2c8c86c288c2a3e4a4a78d6ee1ae2d7a924698b4879f34a046"
+explain = "A job can wait hours in the queue, so before transcribing, the worker looks again for a subtitle that appeared in the meantime (another tool, an earlier run). It repeats only the existing-subtitle checks, 1 (LRC file for audio) and 4 (a subtitle in the target language), and only while SKIP_IF_TARGET_SUBTITLES_EXIST is on. The other skip rules are not repeated, so an explicit request is not second-guessed. A restored job keeps the transcribe or translate mode it was queued with."
