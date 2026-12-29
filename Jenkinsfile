@@ -42,6 +42,7 @@ pipeline {
           }
           env.SUBGEN_VERSION = sh(script: "grep -oP \"subgen_version\\s*=\\s*'\\K[^']+\" subgen.py", returnStdout: true).trim()
         }
+        stash name: 'subgen-source', includes: '**', excludes: '.git/**'
       }
     }
     stage('Linux tests') {
@@ -63,17 +64,8 @@ pipeline {
       agent { label 'win-x64-01' }
       steps {
         catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
-          checkout scm
-          script {
-            if (params.GIT_REF?.trim()) {
-              if (params.GIT_REF ==~ /[0-9]+/) {
-                bat "git fetch origin +refs/pull/${params.GIT_REF}/head:refs/remotes/origin/pr/${params.GIT_REF} && git checkout --force refs/remotes/origin/pr/${params.GIT_REF}"
-                if (params.PR_SHA?.trim()) bat "git rev-parse HEAD | findstr /x /c:\"${params.PR_SHA.trim()}\""
-              } else {
-                bat "git fetch origin +refs/heads/*:refs/remotes/origin/* --prune && git checkout --force ${params.GIT_REF.replaceAll('[^A-Za-z0-9._/-]', '')}"
-              }
-            }
-          }
+          deleteDir()
+          unstash 'subgen-source'
           bat 'where ffmpeg'
           bat 'py -3.11 -m venv .venv-win'
           bat '.venv-win\\Scripts\\python -m pip install -r requirements-test.txt'
