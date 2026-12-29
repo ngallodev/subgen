@@ -9,6 +9,7 @@ pipeline {
   }
   parameters {
     string(name: 'GIT_REF', defaultValue: '', description: 'Optional branch, tag, or PR ref to test. Empty uses the polled SCM revision.')
+    string(name: 'PR_TARGET', defaultValue: '', description: 'For a manual PR number, set its target branch (dev enables the ARM64 PR smoke lane).')
     booleanParam(name: 'PUBLISH_IMAGES', defaultValue: false, description: 'Push Docker Hub images. Requires Jenkins credential dockerhub (username/password).')
   }
   environment {
@@ -35,29 +36,28 @@ pipeline {
         }
       }
     }
-    stage('Install Linux test tools') {
-      agent { label 'built-in' }
-      steps { sh 'docker version >/dev/null' }
-    }
     stage('Linux tests') {
-      parallel {
-        stage('Python 3.11') {
-          agent { label 'built-in' }
-          steps { sh "docker run --rm -v \"$PWD:/w\" -w /w python:3.11-bookworm bash -lc 'apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null && pip install -q -r requirements-test.txt && pytest tests/ -v --tb=short --timeout=60'" }
-        }
-        stage('Python 3.12') {
-          agent { label 'built-in' }
-          steps { sh "docker run --rm -v \"$PWD:/w\" -w /w python:3.12-bookworm bash -lc 'apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null && pip install -q -r requirements-test.txt && pytest tests/ -v --tb=short --timeout=60'" }
-        }
-        stage('Lint') {
-          agent { label 'built-in' }
-          steps { sh "docker run --rm -v \"$PWD:/w\" -w /w python:3.11-slim bash -lc 'pip install -q ruff==0.15.12 && ruff check --ignore E402,PLW1508 subgen.py language_code.py && ruff check --select I --ignore E402,PLW1508 subgen.py language_code.py'" }
-        }
+      agent { label 'built-in' }
+      steps {
+        sh "docker run --rm -v \"\$(pwd):/w\" -w /w python:3.11-bookworm bash -lc 'apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null && pip install -q -r requirements-test.txt && pytest tests/ -v --tb=short --timeout=60'"
+        sh "docker run --rm -v \"\$(pwd):/w\" -w /w python:3.12-bookworm bash -lc 'apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null && pip install -q -r requirements-test.txt && pytest tests/ -v --tb=short --timeout=60'"
+        sh "docker run --rm -v \"\$(pwd):/w\" -w /w python:3.11-slim bash -lc 'pip install -q ruff==0.15.12 && ruff check --ignore E402,PLW1508 subgen.py language_code.py && ruff check --select I --ignore E402,PLW1508 subgen.py language_code.py'"
       }
+      post { always { archiveArtifacts artifacts: '.pytest_cache/**', allowEmptyArchive: true } }
     }
     stage('Windows tests') {
       agent { label 'win-x64-01' }
       steps {
+        checkout scm
+        script {
+          if (params.GIT_REF?.trim()) {
+            if (params.GIT_REF ==~ /[0-9]+/) {
+              bat "git fetch origin +refs/pull/${params.GIT_REF}/head:refs/remotes/origin/pr/${params.GIT_REF} && git checkout --force refs/remotes/origin/pr/${params.GIT_REF}"
+            } else {
+              bat "git fetch origin +refs/heads/*:refs/remotes/origin/* --prune && git checkout --force ${params.GIT_REF.replaceAll('[^A-Za-z0-9._/-]', '')}"
+            }
+          }
+        }
         bat 'where ffmpeg'
         bat 'py -3.11 -m venv .venv-win'
         bat '.venv-win\\Scripts\\python -m pip install -r requirements-test.txt'
@@ -95,7 +95,7 @@ pipeline {
           '
           curl -fsSL -o jfk.wav https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.5/samples/jfk.wav
           curl -fsSL -o ggml-tiny.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
-          docker run --rm --platform linux/arm64 -v "$PWD:/w" --entrypoint whisper-cli subgen:ci-jetson \\
+            docker run --rm --platform linux/arm64 -v "$(pwd):/w" --entrypoint whisper-cli subgen:ci-jetson \\
             -m /w/ggml-tiny.bin -f /w/jfk.wav -l en -nt | tee out-jetson.txt
           grep -qi country out-jetson.txt
         '''
@@ -106,7 +106,7 @@ pipeline {
     }
     stage('ARM64 runtime smoke') {
       agent { label 'built-in' }
-      when { expression { env.BUILD_REF == 'dev' || (env.CHANGE_ID && env.CHANGE_TARGET == 'dev') } }
+      when { expression { env.BUILD_REF == 'dev' || params.PR_TARGET == 'dev' } }
       steps {
         sh '''
           set -eu
@@ -206,8 +206,5 @@ pipeline {
         }
       }
     }
-  }
-  post {
-    always { node('built-in') { archiveArtifacts artifacts: 'out-arm64.txt, out-jetson.txt, .pytest_cache/**', allowEmptyArchive: true } }
   }
 }
