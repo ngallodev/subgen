@@ -23,7 +23,7 @@ pipeline {
         checkout scm
         script {
           if (params.GIT_REF?.trim()) {
-            if (params.GIT_REF ==~ /[0-9]+/) {
+            if (params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET in ['main', 'dev']) {
               sh "git fetch origin '+refs/pull/${params.GIT_REF}/head:refs/remotes/origin/pr/${params.GIT_REF}'"
               sh "git checkout --force 'refs/remotes/origin/pr/${params.GIT_REF}'"
               if (params.PR_TARGET in ['main', 'dev']) {
@@ -34,7 +34,11 @@ pipeline {
               sh "git checkout --force '${params.GIT_REF.replaceAll("'", "")}'"
             }
           }
-          env.BUILD_REF = env.CHANGE_BRANCH ?: env.BRANCH_NAME ?: sh(script: 'git branch --show-current', returnStdout: true).trim()
+          if (params.GIT_REF?.trim() && !(params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET in ['main', 'dev'])) {
+            env.BUILD_REF = params.GIT_REF.trim()
+          } else {
+            env.BUILD_REF = env.CHANGE_BRANCH ?: env.BRANCH_NAME ?: env.GIT_BRANCH?.replaceFirst('^origin/', '') ?: sh(script: 'git branch --show-current', returnStdout: true).trim()
+          }
           if (!env.BUILD_REF) env.BUILD_REF = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
           if (params.PR_SHA?.trim()) {
             def checkedOut = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
@@ -74,7 +78,7 @@ pipeline {
       }
     }
     stage('Docker image builds') {
-      when { expression { isUnix() && env.BUILD_REF in ['main', 'dev'] && !env.CHANGE_ID } }
+      when { expression { env.BUILD_REF in ['main', 'dev'] && !env.CHANGE_ID } }
       agent { label 'built-in' }
       steps {
         catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') { sh '''
@@ -115,7 +119,7 @@ pipeline {
     }
     stage('Jetson PR image test') {
       agent { label 'built-in' }
-      when { expression { params.GIT_REF ==~ /[0-9]+/ && env.RUN_DOCKER_PR == 'true' } }
+      when { expression { params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET in ['main', 'dev'] && env.RUN_DOCKER_PR == 'true' } }
       steps {
         catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') { sh '''
           set -eu
