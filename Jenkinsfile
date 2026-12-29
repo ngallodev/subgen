@@ -24,6 +24,7 @@ pipeline {
         script {
           if (params.GIT_REF?.trim()) {
             if (params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET in ['main', 'dev']) {
+              sh 'git fetch origin +refs/heads/*:refs/remotes/origin/* --prune'
               sh "git fetch origin '+refs/pull/${params.GIT_REF}/head:refs/remotes/origin/pr/${params.GIT_REF}'"
               sh "git checkout --force 'refs/remotes/origin/pr/${params.GIT_REF}'"
               if (params.PR_TARGET in ['main', 'dev']) {
@@ -197,7 +198,7 @@ pipeline {
             git config user.email 'jenkins@localhost'
             trap 'git remote set-url origin https://github.com/ngallodev/subgen.git' EXIT
             git remote set-url origin "https://$PUSH_USER:$PUSH_TOKEN@github.com/ngallodev/subgen.git"
-            if git diff-tree --no-commit-id --name-only -r "$GIT_COMMIT" | grep -qx subgen.py \\
+            if [ "$BUILD_REF" = main ] && git diff-tree --no-commit-id --name-only -r "$GIT_COMMIT" | grep -qx subgen.py \\
                && ! git log -1 --pretty=%s | grep -q '^Bump version to'; then
               if [ -n "${GIT_PREVIOUS_COMMIT:-}" ]; then
                 current=$(grep -oP "subgen_version\\s*=\\s*'\\K[^']+" subgen.py)
