@@ -3,7 +3,7 @@
 SEVERITY_ORDER = ["error", "warning", "info"]
 
 REQUIRED_COMMANDS = [
-    "python tools/build_explorer.py --check --strict",
+    "python tools/build_explorer.py --strict",
 ]
 
 
@@ -67,16 +67,18 @@ def format_report(findings, strict, ci=False):
     parts.append(f"Summary: {counts['error']} error(s), {counts['warning']} warning(s), {counts['info']} info.")
     if ci:
         parts[-1] += f" {sum(1 for f in findings if f.needs_review)} need review (not failures in --ci mode)."
-    bad = prompt_findings(findings, strict, ci)
-    if bad:
-        parts.append("")
-        parts.append(agent_prompt(bad))
     return "\n".join(parts) + "\n"
 
 
 def _info_line(f):
     where = f.where[0] if f.where else ""
     return f"  [{f.category} {f.name}] {f.title}  [{where}]"
+
+
+def prompt_text(bad):
+    """The fix prompt as the contents of explorer-fix-prompt.md: the instructions an LLM needs, nothing else."""
+    lines = agent_prompt(bad).splitlines()
+    return "\n".join(line for line in lines if not line.startswith("----- ")) + "\n"
 
 
 def agent_prompt(bad):
@@ -108,7 +110,7 @@ def agent_prompt(bad):
         "Rules:",
         "- Edit only docs/explorer/spec.toml, docs/explorer/assets/*, tools/explorer/* or README.md, "
         "and only as each finding directs. Files named above: " + ", ".join(edit_files) + ".",
-        "- Never edit docs/subgen-explorer.html. Rebuild it with python tools/build_explorer.py.",
+        "- Never edit the generated page. Rebuild it with python tools/build_explorer.py.",
         "- Never change subgen.py behavior to make the docs pass. If the code looks wrong, stop and report it.",
         "- Never write line numbers, defaults or setting lists into the spec or assets. They come from extraction.",
         "- Never update a fingerprint in docs/explorer/spec.toml before re-reading the changed Python (the check and the "

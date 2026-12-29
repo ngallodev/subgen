@@ -280,6 +280,9 @@ def validate(data, spec, root, readme_path=None):
 
     findings.extend(validate_skip_rules(data, spec))
     findings.extend(validate_page_config(spec))
+    findings.extend(validate_readme_link(spec, "\n".join(readme_lines)))
+    from . import render  # imported here: render builds on Finding through audience
+    findings.extend(render.user_findings(data, spec))
     mark_needs_review(findings)
     findings.sort(key=lambda f: (f.sort_key, f.title))
     return findings
@@ -320,6 +323,49 @@ GATE_EXPECT = (
     "each admission gate is a top-level `if ...: return` or an assignment to a parameter, identified by the first call in its "
     "condition (or a `detect...` task type when there is none)."
 )
+
+
+def gate_route_keys(spec):
+    """Use valid, unique spec keys; invalid entries retain the legacy key in --ci builds."""
+    entries = spec.get("gate", [])
+    counts = {}
+    for entry in entries:
+        key = entry.get("key")
+        if isinstance(key, str) and re.fullmatch(r"[a-z0-9-]+", key):
+            counts[key] = counts.get(key, 0) + 1
+    return {
+        str(entry.get("id")): entry["key"] if isinstance(entry.get("key"), str)
+        and re.fullmatch(r"[a-z0-9-]+", entry["key"]) and counts[entry["key"]] == 1
+        else str(entry.get("id"))
+        for entry in entries
+    }
+
+
+def _gate_key_findings(spec):
+    entries = spec.get("gate", [])
+    counts = {}
+    for entry in entries:
+        key = entry.get("key")
+        if isinstance(key, str) and re.fullmatch(r"[a-z0-9-]+", key):
+            counts[key] = counts.get(key, 0) + 1
+    out = []
+    for entry in entries:
+        ident, key = str(entry.get("id")), entry.get("key")
+        issue = ("missing" if key is None else "invalid" if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9-]+", key)
+                 else "duplicate" if counts[key] > 1 else None)
+        if issue is None:
+            continue
+        out.append(Finding(
+            category="skip-rules", name="gate-key-" + issue, severity="error",
+            title=f"Admission gate {ident} has a {issue} route key",
+            where=[f'{extract.SPEC} [[gate]] id = "{ident}"'],
+            expected="Every admission gate has a unique key matching [a-z0-9-]+.",
+            found="missing" if key is None else repr(key),
+            why="Gate route keys appear in the page address bar and must use plain, unique words.",
+            fix=[f'Add a unique kebab-case `key` to this [[gate]] entry in {extract.SPEC}.'],
+            edit=[extract.SPEC], sort_key=("skip-rules", "gate:" + ident, 7), needs_review=True,
+            item=("gate", ident)))
+    return out
 
 
 def _structure_findings(data):
@@ -410,6 +456,7 @@ def _compare_entries(kind, label, code_items, spec_entries, spec_table, subgen_l
 def validate_skip_rules(data, spec):
     subgen_lines = data["_subgen_source"].splitlines()
     out = _structure_findings(data)
+    out += _gate_key_findings(spec)
     checks = {c["id"]: c for c in data["skip"]["checks"] if not c["header_only"]}
     for c in checks.values():
         c["line"] = c["start_line"]
@@ -488,14 +535,29 @@ def validate_skip_rules(data, spec):
 def validate_page_config(spec):
     page = spec.get("page") or {}
     out = []
-    for key in ("repo_url", "ref"):
+    for key in ("repo_url", "ref", "published_url"):
         if not str(page.get(key, "")).strip():
             out.append(Finding(
                 category="code-link", name="page-config-missing", severity="error",
                 title=f"{extract.SPEC} [page] has no `{key}`",
                 where=[f"{extract.SPEC} [page]"],
-                expected="`[page]` with `repo_url` (https://github.com/<owner>/<repo>) and `ref` (a branch or tag).",
+                expected="`[page]` with `repo_url` (https://github.com/<owner>/<repo>), `ref` (a branch or tag) and `published_url` (where the page is published).",
                 found="missing", why="Source links are built as <repo_url>/blob/<ref>/subgen.py#L<n>; there is no git lookup.",
                 fix=[f"Add `{key}` to [page] in {extract.SPEC}."], edit=[extract.SPEC],
                 sort_key=("code-link", "page:" + key, 0)))
     return out
+
+
+def validate_readme_link(spec, readme_text):
+    url = str((spec.get("page") or {}).get("published_url", "")).strip()
+    if not url or url in readme_text:
+        return []
+    return [Finding(
+        category="readme", name="link-missing", severity="warning",
+        title="README.md does not link to the published explorer page",
+        where=[f"{extract.README}", f"{extract.SPEC} [page] published_url = \"{url}\""],
+        expected=f"The README sentence about skipped files links to {url}.",
+        found="that URL does not appear in README.md",
+        why="Users find the explorer through the README.",
+        fix=[f"Point the explorer link in README.md at {url}, or update published_url in {extract.SPEC} if the page moved."],
+        edit=[extract.README, extract.SPEC], sort_key=("readme", "published_url", 0), needs_review=True)]

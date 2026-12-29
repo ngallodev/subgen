@@ -20,3 +20,9 @@ __pycache__/
 CLAUDE.md
 .claude/
 *_PLAN.md
+
+# Logic explorer: built locally or by the manual "Explorer page" workflow, never committed
+explorer.html
+explorer-fix-prompt.md
+_site/
+docs/subgen-explorer.html

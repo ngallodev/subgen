@@ -161,3 +161,40 @@ Goal: the explorer never asks a maintainer or an unrelated contributor to do any
 
   No generated natural-language claims about behavior: the code excerpts are the technical explanation. They are deterministic and change only when the code does.
 - **Skip-rule chain** nodes get the same drill-down: the full source of the check and its helpers, collapsible, with links.
+
+## Revised scope (2026-12-29, user, supersedes "Scope decisions" and the bot-commit part of "Automation")
+
+- **Published, not committed:** `docs/subgen-explorer.html` is not in git. `.github/workflows/explorer_page.yml` builds the page on push to `main`/`dev` and deploys it with `actions/upload-pages-artifact` + `actions/deploy-pages` (the maintainer enables Pages once: Settings → Pages → Source: GitHub Actions). On pull requests it builds in report mode and writes findings and the agent prompt to the job summary, never failing for drift. The Docker image builds its own copy at image build time (stdlib generator) for the served `/explorer`.
+- **Single-page app:** one self-contained HTML file with hash routing (`#/overview`, `#/flows`, `#/skip-rules`, `#/simulator`, `#/check-a-file`, `#/settings`, `#/faq`). No framework, no network. A persistent header holds the tabs and a global search that jumps across tabs. Deep links and the back button work.
+- **Simulator restored:** `checks.js` mirrors the skip rules, labelled on the page as a what-if tool, with `/explain` named as the exact answer for a real file.
+  - **Parity test drives real code with real files:** `tests/test_explorer_parity.py` generates real media with ffmpeg (audio and subtitle streams with language tags and forced dispositions), creates real sidecar files in temp folders, and runs them through the real `gen_subtitles_queue` admission path with workers held. Nothing internal is patched; only the queue is observed. The JS side runs the same scenario description under node.
+  - **Never blocks contributors:** each JS check carries the fingerprint it was written against. If the Python fingerprint differs, the page marks that check "may be out of date" in the simulator, and the parity test skips that check's scenarios with the reason. Parity is enforced only for checks whose JS and fingerprint were updated together.
+- **"Check a real file" tab:** how to set a key (`subgen_api_key.py`), `curl` and PowerShell examples for `GET /explain` with the auth header, an annotated example response, and a pointer to the path checker at `http://<your-subgen>:9000/explorer`. The served variant renders the path checker there instead.
+- **Flows:** the draft diagrams (startup and scan, watcher, admission/queue/worker, probe cache vs queue file) are rebuilt from `[[flow]]` entries in `spec.toml`. Each node has a `symbol` plus a `match` excerpt that the build validates, a hand-set grid position, and edges, some marked `calls = true` and checked against the AST. Scenario buttons highlight paths. Clicking a node opens the same code drill-down as the settings tab. A node whose anchor breaks is a `code-link` finding; in `--ci` mode it renders with a "may be out of date" mark.
+
+PR stack: 1 extract-report → 2 spa (shell, settings, skip rules, Pages workflow) → 3 flows → 4 simulator (with parity) → 5 check-a-file + FAQ.
+
+## Manual-only automation (2026-12-29, user, supersedes all earlier CI wording)
+
+Documentation must never become a task for contributors, and nothing docs-related runs automatically.
+
+- **The local script is the primary tool.** `python tools/build_explorer.py` writes `explorer.html` (git-ignored). `--serve [--port] [--host]` serves it, on 127.0.0.1 by default; `--host 0.0.0.0` shares it on a LAN with a warning. When findings fail the build it writes `explorer-fix-prompt.md` for an LLM, then the maintainer re-runs. `--test` runs ruff over `tools/`, the opt-in explorer tests and the build in one go.
+- **The CI workflow is `workflow_dispatch` only.** The maintainer triggers "Explorer page" after a satisfactory local run. It lints `tools/`, runs the explorer tests, builds `--strict` and deploys to Pages. There are no push or PR triggers and no automatic summaries. `lint.yml` is unchanged.
+- **Opt-in tests:** the explorer build and parity tests skip unless `SUBGEN_EXPLORER_TESTS=1`, so the normal pytest job never runs them.
+- **The Docker image never fails because of docs:** the image build runs the generator with `--ci` and `|| true` (logging a line). When the file is absent, `/explorer` redirects (302) to the published upstream page.
+
+## Audience switch (2026-12-29, user)
+
+A persistent switch in the page header picks the audience: **End user** (the default) or **Developer**.
+
+- **Developer** shows everything described above.
+- **End user** shows what someone running Subgen needs: what each setting does and its default, why a file was or was not processed and how to change that, the simulator, "Check a real file", the FAQ and plain flow diagrams. It hides source links, line numbers, code excerpts, function names, fingerprints, the "Used in" column, the technical drill-downs, the needs-review list and build facts.
+- **Data, not DOM hiding.** `tools/explorer/audience.py` builds `model["user"]` by allow-list from the developer model plus hand-written text, and the End user views read only that part. Wording that differs is written in `spec.toml`: `audience = "dev"` hides an item, `user_title` / `user_explain` / `user_label` replace developer wording, `fix` says how a user changes the outcome of a skip step, and `[user]` holds the overview text and each tab's introduction. Nothing is invented at render time.
+- **Checked like the rest.** Every string in `model["user"]` passes a code-token check (no snake_case or CamelCase names from the code, no calls, no `module.attr`), and every setting it names must exist. A failure is an `audience` finding: it needs review, so `--ci` still builds, and the page shows a neutral placeholder instead of the text. README descriptions are the user documentation and are shown as written. Log lines are shown as the user sees them, with each value replaced by an ellipsis.
+- **URL and persistence.** The mode is part of the address (`#/settings/QUEUE_FILE?mode=dev`; `?mode=` before the hash also works), then the last choice saved in `localStorage`, then End user. The address always carries the mode, so a link opens as it was shared. A link to something only Developer mode has (a developer-only tab, flow or step) switches to Developer mode and says so instead of failing.
+- **Search** follows the mode: End user search covers settings, plain step titles, log lines and questions, never function names.
+- **Tabs** declare their audience in `render.TABS`; a developer-only tab is left out of the tab bar in End user mode.
+
+## Branch to build from (2026-12-29, user)
+
+The spec `[page] ref` defaults to `main`. `--ref` and the workflow's `ref` input override that default for source links and the version note. The end user version note names the ref used.

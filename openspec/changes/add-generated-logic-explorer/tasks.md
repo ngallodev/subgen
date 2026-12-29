@@ -30,12 +30,13 @@ Note: on `dev`, check 4 of `should_skip_file` lives in `_target_subtitle_exists(
 
 | # | Branch | Base | Contents |
 | --- | --- | --- | --- |
-| 1 | `explorer/1-extract-report` | `dev` | Extractor (settings, skip checks with helper-inclusive fingerprints, gates, dequeue recheck), trimmed findings with agent prompt, `--json`, `--strict`, `spec.toml` (ignore table incl. `LD_LIBRARY_PATH`, `[page]` repo/ref, `[[skip_check]]` explain text). |
-| 2 | `explorer/2-page` | 1 | Renderer, settings reference, generated skip-rule chain, `--check` for local use, `--ci` degrade mode, `explorer_page.yml` bot workflow (regenerate and commit on dev/main, job-summary report on PRs, never blocking), ruff over `tools/`, `tests/test_explorer_build.py` (fails only on extractor crashes), remove `skip-logic-calculator.html`. |
-| 3 | `explorer/3-flows` | 2 | Flow renderer and the content from the drafts; delete drafts. |
-| 4 | `explorer/4-faq` | 3 | FAQ. |
-| 5 | `explorer/5-route-auth` | `dev`, opened only after `explorer/4-faq` and `auth/1-api-key-core` have both merged | Auth status per endpoint, E601. |
+| 1 | `explorer/1-extract-report` | `dev` | Extractor, uses, fingerprints, findings, agent prompt, spec.toml. |
+| 2 | `explorer/2-spa` | 1 | SPA shell with hash routing and search, settings tab with Used in and drill-down, skip-rules tab, Pages workflow (no committed page), PR job summary, build test, ruff over tools/, README link, remove the calculator. |
+| 3 | `explorer/3-flows` | 2 | `[[flow]]` spec entries ported from the drafts, grid renderer, scenarios, node drill-down, anchor validation. |
+| 4 | `explorer/4-simulator` | 3 | `checks.js` with per-check fingerprints, simulator tab redesigned, real-media parity test that skips outdated checks. |
+| 5 | `explorer/5-check-a-file-faq` | 4 | `/explain` how-to tab, FAQ tab. |
+| 6 | `explorer/6-route-auth` | `dev`, opened only after `explorer/5` and `auth/1-api-key-core` have both merged |
 
-Stacks stay independent: the explorer stack (1–4) never depends on the auth/force/explain stack. The two cross-links (`explorer/5`, `explain/3`) start from `dev` once both parents have merged, so neither stack waits on the other.
+Stacks stay independent: the explorer stack (1–5) never depends on the auth/force/explain stack. The two cross-links (`explorer/6`, `explain/3`) start from `dev` once both parents have merged, so neither stack waits on the other.
 
 The README settings fix is a separate single PR, `docs/readme-settings` → `dev`.
