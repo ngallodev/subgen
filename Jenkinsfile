@@ -23,7 +23,7 @@ pipeline {
         checkout scm
         script {
           if (params.GIT_REF?.trim()) {
-            if (params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET in ['main', 'dev']) {
+            if (params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET?.trim()) {
               sh 'git fetch origin +refs/heads/*:refs/remotes/origin/* --prune'
               sh "git fetch origin '+refs/pull/${params.GIT_REF}/head:refs/remotes/origin/pr/${params.GIT_REF}'"
               sh "git checkout --force 'refs/remotes/origin/pr/${params.GIT_REF}'"
@@ -35,9 +35,9 @@ pipeline {
               sh "git checkout --force '${params.GIT_REF.replaceAll("'", "")}'"
             }
           }
-          if (params.GIT_REF?.trim() && !(params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET in ['main', 'dev'])) {
+          if (params.GIT_REF?.trim() && !(params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET?.trim())) {
             env.BUILD_REF = params.GIT_REF.trim()
-          } else if (params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET in ['main', 'dev']) {
+          } else if (params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET?.trim()) {
             env.BUILD_REF = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
           } else {
             def sourceRef = env.GIT_BRANCH ?: sh(script: 'git symbolic-ref --short HEAD || git rev-parse --short HEAD', returnStdout: true).trim()
