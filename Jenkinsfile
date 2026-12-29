@@ -10,6 +10,7 @@ pipeline {
   parameters {
     string(name: 'GIT_REF', defaultValue: '', description: 'Optional branch, tag, or PR ref to test. Empty uses the polled SCM revision.')
     string(name: 'PR_TARGET', defaultValue: '', description: 'For a manual PR number, set its target branch (dev enables the ARM64 PR smoke lane).')
+    string(name: 'PR_SHA', defaultValue: '', description: 'Optional PR head SHA used by the scheduled PR scanner.')
     booleanParam(name: 'PUBLISH_IMAGES', defaultValue: false, description: 'Push Docker Hub images. Requires Jenkins credential dockerhub (username/password).')
   }
   environment {
@@ -32,6 +33,10 @@ pipeline {
           }
           env.BUILD_REF = env.CHANGE_BRANCH ?: env.BRANCH_NAME ?: sh(script: 'git branch --show-current', returnStdout: true).trim()
           if (!env.BUILD_REF) env.BUILD_REF = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+          if (params.PR_SHA?.trim()) {
+            def checkedOut = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+            if (checkedOut != params.PR_SHA.trim()) error("PR head moved: expected ${params.PR_SHA}, got ${checkedOut}")
+          }
           env.SUBGEN_VERSION = sh(script: "grep -oP \"subgen_version\\s*=\\s*'\\K[^']+\" subgen.py", returnStdout: true).trim()
         }
       }
@@ -60,6 +65,7 @@ pipeline {
             if (params.GIT_REF?.trim()) {
               if (params.GIT_REF ==~ /[0-9]+/) {
                 bat "git fetch origin +refs/pull/${params.GIT_REF}/head:refs/remotes/origin/pr/${params.GIT_REF} && git checkout --force refs/remotes/origin/pr/${params.GIT_REF}"
+                if (params.PR_SHA?.trim()) bat "git rev-parse HEAD | findstr /x /c:\"${params.PR_SHA.trim()}\""
               } else {
                 bat "git fetch origin +refs/heads/*:refs/remotes/origin/* --prune && git checkout --force ${params.GIT_REF.replaceAll('[^A-Za-z0-9._/-]', '')}"
               }
