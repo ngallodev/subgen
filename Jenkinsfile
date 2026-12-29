@@ -39,36 +39,44 @@ pipeline {
     stage('Linux tests') {
       agent { label 'built-in' }
       steps {
-        sh "docker run --rm -v \"\$(pwd):/w\" -w /w python:3.11-bookworm bash -lc 'apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null && pip install -q -r requirements-test.txt && pytest tests/ -v --tb=short --timeout=60'"
-        sh "docker run --rm -v \"\$(pwd):/w\" -w /w python:3.12-bookworm bash -lc 'apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null && pip install -q -r requirements-test.txt && pytest tests/ -v --tb=short --timeout=60'"
-        sh "docker run --rm -v \"\$(pwd):/w\" -w /w python:3.11-slim bash -lc 'pip install -q ruff==0.15.12 && ruff check --ignore E402,PLW1508 subgen.py language_code.py && ruff check --select I --ignore E402,PLW1508 subgen.py language_code.py'"
+        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+          sh "docker run --rm -v \"\$(pwd):/w\" -w /w python:3.11-bookworm bash -lc 'apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null && pip install -q -r requirements-test.txt && pytest tests/ -v --tb=short --timeout=60'"
+        }
+        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+          sh "docker run --rm -v \"\$(pwd):/w\" -w /w python:3.12-bookworm bash -lc 'apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null && pip install -q -r requirements-test.txt && pytest tests/ -v --tb=short --timeout=60'"
+        }
+        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+          sh "docker run --rm -v \"\$(pwd):/w\" -w /w python:3.11-slim bash -lc 'pip install -q ruff==0.15.12 && ruff check --ignore E402,PLW1508 subgen.py language_code.py && ruff check --select I --ignore E402,PLW1508 subgen.py language_code.py'"
+        }
       }
       post { always { archiveArtifacts artifacts: '.pytest_cache/**', allowEmptyArchive: true } }
     }
     stage('Windows tests') {
       agent { label 'win-x64-01' }
       steps {
-        checkout scm
-        script {
-          if (params.GIT_REF?.trim()) {
-            if (params.GIT_REF ==~ /[0-9]+/) {
-              bat "git fetch origin +refs/pull/${params.GIT_REF}/head:refs/remotes/origin/pr/${params.GIT_REF} && git checkout --force refs/remotes/origin/pr/${params.GIT_REF}"
-            } else {
-              bat "git fetch origin +refs/heads/*:refs/remotes/origin/* --prune && git checkout --force ${params.GIT_REF.replaceAll('[^A-Za-z0-9._/-]', '')}"
+        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+          checkout scm
+          script {
+            if (params.GIT_REF?.trim()) {
+              if (params.GIT_REF ==~ /[0-9]+/) {
+                bat "git fetch origin +refs/pull/${params.GIT_REF}/head:refs/remotes/origin/pr/${params.GIT_REF} && git checkout --force refs/remotes/origin/pr/${params.GIT_REF}"
+              } else {
+                bat "git fetch origin +refs/heads/*:refs/remotes/origin/* --prune && git checkout --force ${params.GIT_REF.replaceAll('[^A-Za-z0-9._/-]', '')}"
+              }
             }
           }
+          bat 'where ffmpeg'
+          bat 'py -3.11 -m venv .venv-win'
+          bat '.venv-win\\Scripts\\python -m pip install -r requirements-test.txt'
+          bat '.venv-win\\Scripts\\python -m pytest tests/ -v --tb=short --timeout=60'
         }
-        bat 'where ffmpeg'
-        bat 'py -3.11 -m venv .venv-win'
-        bat '.venv-win\\Scripts\\python -m pip install -r requirements-test.txt'
-        bat '.venv-win\\Scripts\\python -m pytest tests/ -v --tb=short --timeout=60'
       }
     }
     stage('Docker image builds') {
       when { expression { isUnix() && env.BUILD_REF in ['main', 'dev'] && !env.CHANGE_ID } }
       agent { label 'built-in' }
       steps {
-        sh '''
+        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') { sh '''
           set -eu
           docker buildx create --name subgen-ci --use 2>/dev/null || docker buildx use subgen-ci
           docker buildx inspect --bootstrap
@@ -98,18 +106,51 @@ pipeline {
             docker run --rm --platform linux/arm64 -v "$(pwd):/w" --entrypoint whisper-cli subgen:ci-jetson \\
             -m /w/ggml-tiny.bin -f /w/jfk.wav -l en -nt | tee out-jetson.txt
           grep -qi country out-jetson.txt
-        '''
+        ''' }
       }
       post {
         always { sh 'docker buildx rm subgen-ci >/dev/null 2>&1 || true' }
       }
     }
+    stage('Jetson PR image test') {
+      agent { label 'built-in' }
+      when { expression { params.GIT_REF ==~ /[0-9]+/ } }
+      steps {
+        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') { sh '''
+          set -eu
+          docker buildx create --name subgen-pr --use 2>/dev/null || docker buildx use subgen-pr
+          docker buildx inspect --bootstrap
+          docker buildx build --platform linux/arm64 --load --file Dockerfile.whispercpp \\
+            --build-arg GGML_BACKEND=cuda --build-arg BUILD_BASE=nvidia/cuda:12.6.3-devel-ubuntu24.04 \\
+            --build-arg RUNTIME_BASE=ubuntu:24.04 --build-arg CUDA_ARCHITECTURES=87 \\
+            --build-arg BUNDLE_CUDA_LIBS=1 --build-arg SUBGEN_BRANCH=dev --tag subgen:ci-jetson .
+          docker run --rm --platform linux/arm64 --entrypoint bash subgen:ci-jetson -c '
+            set -e
+            missing=$(ldd /opt/whisper/whisper-cli /opt/whisper/libggml-cuda.so | grep "not found" | grep -v libcuda.so.1 || true)
+            test -z "$missing" || { echo "$missing"; exit 1; }
+            ls /opt/whisper | grep -E "libcudart|libcublas"
+          '
+          curl -fsSL -o jfk.wav https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.5/samples/jfk.wav
+          curl -fsSL -o ggml-tiny.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
+          docker run --rm --platform linux/arm64 -v "$(pwd):/w" --entrypoint whisper-cli subgen:ci-jetson \\
+            -m /w/ggml-tiny.bin -f /w/jfk.wav -l en -nt | tee out-jetson-pr.txt
+          grep -qi country out-jetson-pr.txt
+        ''' }
+      }
+      post { always { sh 'docker buildx rm subgen-pr >/dev/null 2>&1 || true' } }
+    }
     stage('ARM64 runtime smoke') {
       agent { label 'built-in' }
       when { expression { env.BUILD_REF == 'dev' || params.PR_TARGET == 'dev' } }
       steps {
-        sh '''
+        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') { sh '''
           set -eu
+          if [ "$BUILD_REF" != dev ]; then
+            docker buildx create --name subgen-arm64-pr --use 2>/dev/null || docker buildx use subgen-arm64-pr
+            docker buildx inspect --bootstrap
+            docker buildx build --platform linux/arm64 --load --file Dockerfile.whispercpp \\
+              --build-arg GGML_BACKEND=cpu --build-arg SUBGEN_BRANCH=dev --tag subgen:ci-cpu-arm64 .
+          fi
           curl -fsSL -o jfk.wav https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.5/samples/jfk.wav
           docker run -d --platform linux/arm64 --name subgen-arm64-smoke -p 9000:9000 \\
             -e WHISPER_MODEL=tiny -e TRANSCRIBE_DEVICE=cpu -e MODEL_PATH=/models -e PUID=0 \\
@@ -122,8 +163,9 @@ pipeline {
           grep -qi country out-arm64.txt
           curl -sf -m 300 -F "audio_file=@jfk.wav" http://127.0.0.1:9000/detect-language | tee lang-arm64.json
           grep -q '"en"' lang-arm64.json
-        '''
+        ''' }
       }
+      post { always { sh 'docker buildx rm subgen-arm64-pr >/dev/null 2>&1 || true' } }
     }
     stage('Version bump and template changelog') {
       agent { label 'built-in' }
