@@ -86,13 +86,18 @@ pipeline {
           docker buildx build --platform linux/arm64 --load --file Dockerfile.whispercpp \\
             --build-arg GGML_BACKEND=cuda --build-arg BUILD_BASE=nvidia/cuda:12.6.3-devel-ubuntu24.04 \\
             --build-arg RUNTIME_BASE=ubuntu:24.04 --build-arg CUDA_ARCHITECTURES=87 \\
-            --build-arg BUNDLE_CUDA_LIBS=1 --build-arg SUBGEN_BRANCH=dev --tag subgen:ci-jetson .
+            --build-arg BUNDLE_CUDA_LIBS=1 --build-arg "SUBGEN_BRANCH=$BUILD_REF" --tag subgen:ci-jetson .
           docker run --rm --platform linux/arm64 --entrypoint bash subgen:ci-jetson -c '
             set -e
             missing=$(ldd /opt/whisper/whisper-cli /opt/whisper/libggml-cuda.so | grep "not found" | grep -v libcuda.so.1 || true)
             test -z "$missing" || { echo "$missing"; exit 1; }
             ls /opt/whisper | grep -E "libcudart|libcublas"
           '
+          curl -fsSL -o jfk.wav https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.5/samples/jfk.wav
+          curl -fsSL -o ggml-tiny.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
+          docker run --rm --platform linux/arm64 -v "$PWD:/w" --entrypoint whisper-cli subgen:ci-jetson \\
+            -m /w/ggml-tiny.bin -f /w/jfk.wav -l en -nt | tee out-jetson.txt
+          grep -qi country out-jetson.txt
         '''
       }
       post {
@@ -203,6 +208,6 @@ pipeline {
     }
   }
   post {
-    always { node('built-in') { archiveArtifacts artifacts: 'out-arm64.txt, .pytest_cache/**', allowEmptyArchive: true } }
+    always { node('built-in') { archiveArtifacts artifacts: 'out-arm64.txt, out-jetson.txt, .pytest_cache/**', allowEmptyArchive: true } }
   }
 }
