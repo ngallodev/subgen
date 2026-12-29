@@ -26,6 +26,9 @@ pipeline {
             if (params.GIT_REF ==~ /[0-9]+/) {
               sh "git fetch origin '+refs/pull/${params.GIT_REF}/head:refs/remotes/origin/pr/${params.GIT_REF}'"
               sh "git checkout --force 'refs/remotes/origin/pr/${params.GIT_REF}'"
+              if (params.PR_TARGET in ['main', 'dev']) {
+                env.RUN_DOCKER_PR = sh(script: "git diff --name-only origin/${params.PR_TARGET}...HEAD | grep -E '^(Dockerfile\\.whispercpp|requirements\\.whispercpp\\.txt|subgen\\.py|language_code\\.py|launcher\\.py|entrypoint\\.sh|\\.github/workflows/(build_JETSON|arm64_smoke)\\.yml)\$' >/dev/null && echo true || echo false", returnStdout: true).trim()
+              }
             } else {
               sh 'git fetch origin +refs/heads/*:refs/remotes/origin/* --prune'
               sh "git checkout --force '${params.GIT_REF.replaceAll("'", "")}'"
@@ -120,7 +123,7 @@ pipeline {
     }
     stage('Jetson PR image test') {
       agent { label 'built-in' }
-      when { expression { params.GIT_REF ==~ /[0-9]+/ } }
+      when { expression { params.GIT_REF ==~ /[0-9]+/ && env.RUN_DOCKER_PR == 'true' } }
       steps {
         catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') { sh '''
           set -eu
@@ -147,7 +150,7 @@ pipeline {
     }
     stage('ARM64 runtime smoke') {
       agent { label 'built-in' }
-      when { expression { env.BUILD_REF == 'dev' || params.PR_TARGET == 'dev' } }
+      when { expression { env.BUILD_REF == 'dev' || (params.PR_TARGET == 'dev' && env.RUN_DOCKER_PR == 'true') } }
       steps {
         catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') { sh '''
           set -eu
