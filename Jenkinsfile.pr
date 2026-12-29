@@ -11,15 +11,13 @@ pipeline {
           def current = sh(script: '''python3 - <<'PY'
 import json
 prs = json.load(open("open-prs.json", encoding="utf-8"))
-pr_refs = {p["head"]["ref"] for p in prs if p["base"]["ref"] in ("main", "dev")}
+pr_refs = {p["head"]["ref"] for p in prs}
 for branch in json.load(open("branches.json", encoding="utf-8")):
     name = branch["name"]
     if name not in ("main", "dev") and name not in pr_refs:
         print("branch:" + name, branch["commit"]["sha"], "-")
 for pr in prs:
-    target = pr["base"]["ref"]
-    if target in ("main", "dev"):
-        print("pr:" + str(pr["number"]), pr["head"]["sha"], target)
+    print("pr:" + str(pr["number"]), pr["head"]["sha"], pr["base"]["ref"])
 PY''', returnStdout: true).trim().readLines()
           def stateFile = 'branch-pr-state.txt'
           def oldState = fileExists(stateFile) ? readFile(stateFile).readLines() : []
