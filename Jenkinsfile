@@ -21,8 +21,13 @@ pipeline {
         checkout scm
         script {
           if (params.GIT_REF?.trim()) {
-            sh 'git fetch origin --prune'
-            sh "git checkout --force '${params.GIT_REF.replaceAll("'", "")}'"
+            if (params.GIT_REF ==~ /[0-9]+/) {
+              sh "git fetch origin '+refs/pull/${params.GIT_REF}/head:refs/remotes/origin/pr/${params.GIT_REF}'"
+              sh "git checkout --force 'refs/remotes/origin/pr/${params.GIT_REF}'"
+            } else {
+              sh 'git fetch origin +refs/heads/*:refs/remotes/origin/* --prune'
+              sh "git checkout --force '${params.GIT_REF.replaceAll("'", "")}'"
+            }
           }
           env.BUILD_REF = env.CHANGE_BRANCH ?: env.BRANCH_NAME ?: sh(script: 'git branch --show-current', returnStdout: true).trim()
           if (!env.BUILD_REF) env.BUILD_REF = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
