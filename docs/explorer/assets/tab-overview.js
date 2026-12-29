@@ -35,6 +35,9 @@
           h("ul", null, review.map(function (f) {
             var link = null;
             if (f.item.length && f.item[0] === "flow") link = EX.hash("flows", f.item[1].split(":"));
+            else if (f.item.length && f.item[0] === "faq") link = EX.hash("faq", f.item[1]);
+            else if (f.item.length && f.item[0] === "sim") link = EX.hash("simulator");
+            else if (f.item.length && f.item[0] === "check-a-file") link = EX.hash("check-a-file");
             else if (f.item.length) link = EX.hash("skip-rules", f.item[0] === "check" ? f.item[1] : f.item[0] === "recheck" ? "recheck" : EX.gateKey(f.item[1]));
             return h("li", null, link ? h("a", { href: link }, f.title) : f.title,
               h("span", { class: "muted small" }, " (" + f.category + ", " + f.name + ")"));

@@ -284,8 +284,11 @@ def validate(data, spec, root, readme_path=None):
     findings.extend(validate_simulator(data, (root / extract.CHECKS_JS).read_text(encoding="utf-8")))
     from . import flows  # imported here: flows builds on Finding
     names = {s["name"] for s in data["settings"]}
-    findings.extend(flows.resolve(spec, data["_subgen_source"], names)[1])
-    from . import render  # imported here: render builds on Finding through audience
+    flows_model, flow_findings = flows.resolve(spec, data["_subgen_source"], names)
+    findings.extend(flow_findings)
+    from . import faq, render
+    skip = render.skip_model(data, spec, [])
+    findings.extend(faq.resolve_all(spec, data, skip, flows_model, names)[2])
     findings.extend(render.user_findings(data, spec))
     mark_needs_review(findings)
     findings.sort(key=lambda f: (f.sort_key, f.title))

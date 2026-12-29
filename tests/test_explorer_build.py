@@ -71,7 +71,8 @@ def test_page_is_self_contained_and_never_uses_innerhtml(tmp_path):
 def test_flow_anchors_resolve_on_the_current_code():
     result = subprocess.run([sys.executable, str(ROOT / "tools" / "build_explorer.py"), "--check"],
                             cwd=ROOT, capture_output=True, text=True, timeout=120)
-    assert "[code-link " not in result.stderr and "[flows " not in result.stderr, result.stderr
+    for category in ("[code-link ", "[flows ", "[faq ", "[check-a-file "):
+        assert category not in result.stderr, result.stderr
 
 
 def test_a_broken_flow_anchor_is_reported_and_the_ci_page_marks_the_node(tmp_path):
@@ -117,10 +118,40 @@ def test_an_out_of_date_simulator_step_is_reported_and_the_ci_page_marks_it(tmp_
     assert "may be out of date" in out.read_text(encoding="utf-8")
 
 
+def _copy_inputs(tmp_path):
+    import shutil
+    for name in ("subgen.py", "language_code.py", "launcher.py", "entrypoint.sh", "README.md"):
+        shutil.copy(ROOT / name, tmp_path / name)
+    shutil.copytree(ROOT / "tools", tmp_path / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(ROOT / "docs" / "explorer", tmp_path / "docs" / "explorer")
+    return tmp_path / "docs" / "explorer" / "spec.toml", str(tmp_path / "tools" / "build_explorer.py")
+
+
+def test_broken_faq_links_and_example_are_reported_and_the_ci_page_marks_the_entry(tmp_path):
+    spec, script = _copy_inputs(tmp_path)
+    text = spec.read_text(encoding="utf-8")
+    ref = 'symbol = "restore_queue"\nmatch = "saved = task_queue.take_saved()"\nlabel = "Saved jobs are admitted again at startup"'
+    assert ref in text
+    assert 'settings = ["QUEUE_FILE", "PROBE_CACHE_PATH", "SKIP_STARTUP_SCAN"]' in text
+    assert '"forceable": true,' in text
+    text = text.replace(ref, ref.replace("take_saved()", "nothing()"), 1)
+    text = text.replace('settings = ["QUEUE_FILE", "PROBE_CACHE_PATH", "SKIP_STARTUP_SCAN"]', 'settings = ["QUEUE_FILE", "NO_SUCH_SETTING"]', 1)
+    text = text.replace('"forceable": true,', '"forceable": true', 1)  # no longer valid JSON
+    spec.write_text(text, encoding="utf-8")
+    strict = subprocess.run([sys.executable, script, "--check"], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert strict.returncode == 1
+    for name in ("faq-match-missing", "faq-setting-unknown", "check-a-file-example-invalid"):
+        assert name in strict.stderr, strict.stderr
+    out = tmp_path / "ci.html"
+    ci = subprocess.run([sys.executable, script, "--ci", "--out", str(out)], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert ci.returncode == 0, ci.stderr
+    page = out.read_text(encoding="utf-8")
+    assert "The line this answer points at was not found." in page
+
+
 # --------------------------------------------------------------------------
 # Audience modes. End user mode draws only model["user"], which tools/explorer/audience.py builds by allow-list.
 # --------------------------------------------------------------------------
-# Audience modes. End user mode draws only model["user"], which tools/explorer/audience.py builds by allow-list.
 
 CODE_KEYS = {"line", "end_line", "parse_line", "excerpt", "statement", "file", "symbol", "symbol_line", "fingerprint", "uses",
              "depends_on", "helpers", "call_sites", "inner", "test", "source", "refs", "converters", "default_source", "messages", "where"}
@@ -165,18 +196,18 @@ def test_end_user_part_of_the_model_has_no_code(tmp_path):
     allowed = set(spec["user"]["allowed_terms"])
     for path, text in _strings(user):
         assert "/blob/" not in text and not re.search(r"\.py:\d|#L\d", text), (path, text)
-        if path.endswith(".description"):
-            continue  # README text, the user documentation itself, is shown as written
+        if path.endswith(".description") or path in {".check_a_file.response", ".check_a_file.key_command", ".check_a_file.compose", ".check_a_file.curl", ".check_a_file.powershell"}:
+            continue  # command examples and the example response are what the user types and receives
         if re.search(r"\.(ident|id|stage|kind|level|section|from|to|anchor)$|\.(affects|path)\[\d+\]$", path):
             continue  # ids that address an item in the URL (shared by both modes so links can switch); never drawn as text
         assert audience.code_tokens(text, symbols, allowed) == [], (path, text)
+    assert all("refs" not in entry for entry in user["faq"])
     shown = {t["id"] for t in model["tabs"] if t["audience"] != "dev"}
     assert set(user["lead"]) <= shown
     # every setting is in end user mode; developer-only skip steps are not
     assert {s["name"] for s in user["settings"]["settings"]} == {s["name"] for s in model["settings"]}
     hidden = {s["key"] for s in model["skip"]["steps"]} - {s["key"] for s in user["skip"]["steps"]}
-    assert "3" in hidden  # spec.toml marks the audio-language lookup audience = "dev"
-    # flows: the storage internals are developer-only; the others keep every node, with plain labels
+    assert "3" in hidden
     assert [f["id"] for f in user["flows"]] == [f["id"] for f in model["flows"] if f["id"] != "storage"]
     for uf in user["flows"]:
         df = [f for f in model["flows"] if f["id"] == uf["id"]][0]
@@ -214,8 +245,7 @@ def test_code_in_end_user_text_is_reported_and_left_out_of_the_page(tmp_path):
     text = spec.read_text(encoding="utf-8")
     old = 'fix = "Remove the file\'s audio language from SKIP_IF_AUDIO_LANGUAGES."'
     assert old in text
-    spec.write_text(text.replace(old, 'fix = "Remove that language from SKIP_IF_AUDIO_LANGUAGES; see get_audio_languages()."', 1)
-                    .replace(old, old), encoding="utf-8")
+    spec.write_text(text.replace(old, 'fix = "Remove that language from SKIP_IF_AUDIO_LANGUAGES; see get_audio_languages()."', 1), encoding="utf-8")
     strict = subprocess.run([sys.executable, script, "--check"], cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert strict.returncode == 1 and "code-in-plain-text" in strict.stderr and "get_audio_languages()" in strict.stderr
     out = tmp_path / "ci.html"
@@ -226,15 +256,6 @@ def test_code_in_end_user_text_is_reported_and_left_out_of_the_page(tmp_path):
     assert step["fix"] == "" and "get_audio_languages" not in str(user)
 
 
-def _copy_inputs(tmp_path):
-    import shutil
-    for name in ("subgen.py", "language_code.py", "launcher.py", "entrypoint.sh", "README.md"):
-        shutil.copy(ROOT / name, tmp_path / name)
-    shutil.copytree(ROOT / "tools", tmp_path / "tools", ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copytree(ROOT / "docs" / "explorer", tmp_path / "docs" / "explorer")
-    return tmp_path / "docs" / "explorer" / "spec.toml", str(tmp_path / "tools" / "build_explorer.py")
-
-
 def user_routes(model):
     """Every tab end user mode shows, and every detail it can open there."""
     user = model["user"]
@@ -242,6 +263,7 @@ def user_routes(model):
     routes += [("skip-rules", [s["key"]]) for s in user["skip"]["steps"] if s["kind"] != "group"]
     routes += [("settings", [s["name"]]) for s in user["settings"]["settings"] if s["affects"]]
     routes += [("flows", [f["id"], n["id"]]) for f in user["flows"] for n in f["nodes"]]
+    routes += [("faq", [e["id"]]) for e in user["faq"]]
     return routes
 
 

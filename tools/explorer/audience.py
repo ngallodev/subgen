@@ -276,13 +276,60 @@ def flows_user(ctx, flows_model, spec):
     return out
 
 
+def faq_user(ctx, faq_model, spec, user_skip_keys, user_flow_ids):
+    entries = {e.get("id"): e for e in spec.get("faq", [])}
+    out = []
+    for item in faq_model:
+        source = entries.get(item["id"], {})
+        where = f'{extract.SPEC} [[faq]] id = "{item["id"]}"'
+        if ctx.audience(where, source) == "dev":
+            continue
+        question_src = source.get("user_question") or item["question"]
+        question = ctx.text(where + " user_question", question_src, "Question pending plain-language review.")
+        answer_src = source.get("user_answer") or item["answer"]
+        answer = [ctx.text(f"{where} user_answer paragraph {i + 1}", p,
+                           "No plain-language answer has been written for this yet. Developer mode has the technical one.")
+                  for i, p in enumerate(answer_src)]
+        settings = [ctx.text(f"{where} setting {name}", name) for name in item["settings"]]
+        steps = [key for key in item["steps"] if key in user_skip_keys]
+        flows = [key for key in item["flows"] if key.partition(":")[0] in user_flow_ids]
+        stale = ctx.text(where + " stale", item.get("stale", ""))
+        entry = {"id": item["id"], "question": question, "answer": answer, "settings": settings,
+                 "steps": steps, "flows": flows, "stale": stale}
+        if item.get("unanchored"):
+            unanchored = ctx.text(where + " unanchored", item["unanchored"])
+            if unanchored:
+                entry["unanchored"] = unanchored
+        out.append(entry)
+    return out
+
+
+def check_a_file_user(ctx, caf):
+    if not caf:
+        return None
+    out = dict(caf)
+    for key in ("intro", "requires", "key_intro", "response_intro", "errors_intro", "ui_note"):
+        out[key] = ctx.text(f"{extract.SPEC} [check_a_file] {key}", caf.get(key, ""))
+    out["key_steps"] = [ctx.text(f"{extract.SPEC} [check_a_file] key_steps paragraph {i + 1}", p)
+                        for i, p in enumerate(caf.get("key_steps", []))]
+    out["fields"] = [{"name": f["name"], "text": ctx.text(f"{extract.SPEC} [[check_a_file.field]] {f['name']}", f["text"])}
+                     for f in caf.get("fields", [])]
+    out["errors"] = [{"code": e["code"], "text": ctx.text(f"{extract.SPEC} [[check_a_file.status]] {e['code']}", e["text"])}
+                     for e in caf.get("errors", [])]
+    return out
+
+
 def build(ctx, model, spec, tab_ids):
     """model is the developer model render.py built; returns model["user"]."""
     skip = skip_user(ctx, model["skip"], spec)
+    flows = flows_user(ctx, model["flows"], spec)
+    user_skip_keys = {s["key"] for s in skip["steps"] if s["kind"] != "group"}
     return {
         "lead": tabs_user(ctx, spec, tab_ids),
         "overview": overview_user(ctx, spec, model["meta"]["ref"]),
         "skip": skip,
         "settings": settings_user(model["settings"], model["sections"], skip["steps"], spec),
-        "flows": flows_user(ctx, model["flows"], spec),
+        "flows": flows,
+        "faq": faq_user(ctx, model["faq"], spec, user_skip_keys, {f["id"] for f in flows}),
+        "check_a_file": check_a_file_user(ctx, model["check_a_file"]),
     }

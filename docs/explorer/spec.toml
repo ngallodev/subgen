@@ -19,7 +19,15 @@ published_url = "https://mcclouds.github.io/subgen/"
 #   user changes the outcome of a skip step.
 # - allowed_terms: tokens that look like code but are things a user types (a host setting, a file name). One reason each.
 [user]
-allowed_terms = []
+# Users run this key-generation script inside their Subgen container.
+# Users set this variable on the Subgen server when configuring API-key protection.
+# Users put this variable on their command-line machine to authenticate requests.
+# Users read this API response field when a forced request cannot replace an existing subtitle.
+# Users read this API response field to see which step decided.
+# Users read this API response field for the command to queue a file anyway.
+# Users read this API response field to know whether the decision happened after detection.
+# Users read this API response field for the actions available for the file.
+allowed_terms = ["subgen_api_key.py", "SUBGEN_API_KEY_HASH", "SUBGEN_API_KEY", "blocked_by_existing", "decided_by", "force_command", "decided_after_detection", "next_steps"]
 intro = "Why Subgen picks up or skips a media file, and which setting changes that. Settings, defaults and the order of the rules are read from Subgen's code each time this page is built."
 version_note = "This page was built from Subgen's {ref} branch, so it can differ from the release you run. A setting or rule missing in your version was added later or has been removed."
 
@@ -1704,3 +1712,368 @@ path = ["need", "stat_q", "memo_q", "db_q", "probe_q", "probe_fail"]
 id = "queue-save"
 label = "Queue file: save and restore"
 path = ["put_event", "sched", "write", "replace", "finished", "restart", "readmit"]
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Check a real file: how to ask a running Subgen exactly what it would do with a path (GET /explain).
+# The example response must be valid JSON and show every [[check_a_file.field]] the text explains; the build checks both.
+# Shape of the response: openspec/changes/add-skip-explanation/design.md. The evidence inside each gate differs per gate.
+[check_a_file]
+title = "Check a real file"
+intro = "The Simulator models the rules. To get the exact answer for one real file, ask a running Subgen: `GET /explain` runs the same admission steps the code runs, on the file as Subgen sees it, and reports which step decides. It never queues the file, runs the model or writes anything."
+requires = "This needs a Subgen version that includes `/explain`. It is protected by an API key, so set one first."
+key_intro = "Create a key and give Subgen only its hash:"
+key_steps = [
+  "Run `python3 /subgen/subgen_api_key.py` inside the container. It prints a key and a line starting `SUBGEN_API_KEY_HASH=`. Keep the key somewhere safe; Subgen never stores it.",
+  "Put that line in the `environment:` section of your compose file, then recreate the container.",
+  "Export the key on the machine you run the checks from, as `SUBGEN_API_KEY`.",
+]
+key_command = "docker exec -it subgen python3 /subgen/subgen_api_key.py"
+compose = '''services:
+  subgen:
+    environment:
+      - SUBGEN_API_KEY_HASH=sha256:<hash printed by subgen_api_key.py>'''
+curl = '''export SUBGEN_API_KEY='<the key>'
+curl -G -H "Authorization: Bearer $SUBGEN_API_KEY" \
+  --data-urlencode "file=/tv/Show/S01E02.mkv" \
+  "http://<your-subgen>:9000/explain"'''
+powershell = '''$headers = @{ Authorization = "Bearer $env:SUBGEN_API_KEY" }
+$file = [uri]::EscapeDataString("/tv/Show/S01E02.mkv")
+Invoke-RestMethod -Headers $headers -Uri "http://<your-subgen>:9000/explain?file=$file" | ConvertTo-Json -Depth 6'''
+response_intro = "Use the path as your media server or Subgen sees it. Optional parameters are `task` (transcribe or translate), `forceLanguage` and `entry`. A file that would be skipped is still a normal answer (HTTP 200). The example is shortened; the evidence differs per gate."
+response = '''{
+  "file": "/tv/Show/S01E02.mkv",
+  "mapped_file": "/media/tv/Show/S01E02.mkv",
+  "entry": "scan",
+  "verdict": "skipped",
+  "decided_by": "skip.4",
+  "message": "Skipping S01E02.mkv: Subtitles already exist in English.",
+  "gates": [
+    { "id": "queue.active", "result": "pass", "evidence": { "queued": false, "processing": false } },
+    { "id": "audio.stream", "result": "pass", "evidence": { "audio_streams": [ { "language": "eng", "codec": "aac" } ] } },
+    { "id": "lang.choose", "result": "pass", "evidence": { "chosen": "eng" } },
+    { "id": "skip.4", "result": "decided", "evidence": { "sidecar": "S01E02.en.srt" } }
+  ],
+  "config": { "SKIP_IF_TARGET_SUBTITLES_EXIST": true },
+  "next_steps": {
+    "forceable": true,
+    "force_command": "curl -X POST -H \"Authorization: Bearer $SUBGEN_API_KEY\" 'http://<your-subgen>:9000/force?file=%2Ftv%2FShow%2FS01E02.mkv&task=transcribe&forceLanguage=en'",
+    "writes": "/media/tv/Show/S01E02.subgen.medium.eng.srt",
+    "blocked_by_existing": null,
+    "decided_after_detection": false,
+    "alternatives": [ "Remove or rename /media/tv/Show/S01E02.en.srt", "Set SKIP_IF_TARGET_SUBTITLES_EXIST=False (affects every file)" ]
+  },
+  "evaluated_now": true
+}'''
+ui_note = "Subgen versions with the path checker serve it at `http://<your-subgen>:9000/explorer`, where you type the path and the key and get the result laid out like the Skip rules tab. This published page cannot ask your server, because a page on another site must not hold your key."
+errors_intro = "Anything but a normal answer:"
+
+[[check_a_file.field]]
+name = "verdict"
+text = "What would happen to this file today: it would be queued, it is skipped, or it cannot be processed."
+
+[[check_a_file.field]]
+name = "decided_by"
+text = "The step that decided, using the same numbers as the Skip rules tab (`skip.4` is check 4). Steps after it were not reached."
+
+[[check_a_file.field]]
+name = "gates"
+text = "Every step that ran, in order, with its result and the evidence it used: the audio tracks, the sidecar file that matched, the file Subgen would write."
+
+[[check_a_file.field]]
+name = "next_steps"
+text = "What you can do about it. `alternatives` lists settings or files to change."
+
+[[check_a_file.field]]
+name = "force_command"
+text = "A ready-to-run command that queues the file anyway. It reads the key from `$SUBGEN_API_KEY` and never contains it. Forcing never overwrites an existing Subgen subtitle: if `writes` already exists, `blocked_by_existing` names it and `forceable` is false."
+
+[[check_a_file.field]]
+name = "decided_after_detection"
+text = "True when the language is only known after Whisper detects it, so the output name cannot be given yet (`writes` is null). Only the write-time check then protects an existing file."
+
+[[check_a_file.status]]
+code = "401"
+text = "The key is missing or wrong. Send `Authorization: Bearer <key>` (or `X-Subgen-Key`)."
+
+[[check_a_file.status]]
+code = "403"
+text = "No key is configured on the server. Set `SUBGEN_API_KEY_HASH` as above."
+
+[[check_a_file.status]]
+code = "400"
+text = "The `file` parameter is empty, or `task` or `entry` has a value the server does not know. The message lists the allowed values."
+
+# ---------------------------------------------------------------------------------------------------------------------
+# FAQ. Each entry names what it talks about; the build checks every setting, step, flow node and code reference.
+# [[faq.ref]]: symbol + a fragment (`match`) that occurs exactly once in that function; the page links to that line.
+# `unanchored` is only for an entry about behaviour that is not in this code; it says why.
+
+[[faq]]
+id = "skipped-no-subtitle"
+question = "Why was my file skipped when it has no subtitle?"
+answer = [
+  "Check 4 looks for a subtitle in the audio language and also for the exact file Subgen would write. If that name exists, for example `Movie.subgen.medium.eng.srt`, the file is skipped with \"Generated subtitle ... already exists\", even if your player does not list it.",
+  "Some checks skip without looking for a subtitle at all: an unknown audio language with `SKIP_UNKNOWN_LANGUAGE`, a language outside `PREFERRED_AUDIO_LANGUAGES` while `LIMIT_TO_PREFERRED_AUDIO_LANGUAGE` is on, or a language listed in `SKIP_IF_AUDIO_LANGUAGES`.",
+  "When the audio language is unknown, check 4 counts any sidecar subtitle as coverage, because there is no language to compare it with.",
+  "The log line says which check fired: `Skipping <file>: ...`. Find that text on the Skip rules tab, or ask a running Subgen about the real file.",
+]
+settings = ["SKIP_IF_TARGET_SUBTITLES_EXIST", "SKIP_UNKNOWN_LANGUAGE", "LIMIT_TO_PREFERRED_AUDIO_LANGUAGE", "SKIP_IF_AUDIO_LANGUAGES", "SUBTITLE_LANGUAGE_NAME"]
+steps = ["4", "2", "3a", "3b"]
+flows = ["admission"]
+
+[[faq.ref]]
+symbol = "_target_subtitle_exists"
+match = "expected_output = name_subtitle(file_path, target_language)"
+label = "The file Subgen would write is looked for"
+
+[[faq.ref]]
+symbol = "has_external_subtitle_in_language"
+match = "if target_language == LanguageCode.NONE:"
+label = "Unknown language: any sidecar counts"
+
+[[faq.ref]]
+symbol = "should_skip_file"
+match = "if skip_if_target_subtitle_exists and _target_subtitle_exists(file_path, target_language):"
+label = "Check 4 runs only while SKIP_IF_TARGET_SUBTITLES_EXIST is on"
+
+[[faq]]
+id = "sidecar-names"
+question = "Which sidecar subtitle names does Subgen recognise?"
+answer = [
+  "Subgen lists the video's own folder and one level of subfolders (a `Subs` folder next to the video). It does not look deeper.",
+  "Only files with a subtitle extension are looked at: `.srt .vtt .sub .ass .ssa .idx .sbv .pgs .ttml .lrc`, in lower case.",
+  "The name must be the video's name without its extension, followed by a dot. `Movie.mkv` matches `Movie.en.srt` and `Movie.srt`, but not `Movie2.en.srt`.",
+  "The parts between the dots are compared with the target language: an ISO 639-1 code (`en`), an ISO 639-2 code (`eng`) or the English name (`English`) all match. Order does not matter, so `Movie.eng.sdh.srt` and `Movie.sdh.eng.srt` both count.",
+  "With `SKIP_ONLY_SUBGEN_SUBTITLES` on, only names with a `subgen` part count (`Movie.subgen.eng.srt`), and embedded streams are ignored.",
+]
+settings = ["SKIP_ONLY_SUBGEN_SUBTITLES", "SHOW_IN_SUBNAME_SUBGEN", "SUBTITLE_LANGUAGE_NAMING_TYPE"]
+steps = ["4"]
+
+[[faq.ref]]
+symbol = "has_external_subtitle_in_language"
+match = 'if subtitle_name != video_name and not subtitle_name.startswith(video_name + "."):'
+label = "The name must be the video's name plus a dot"
+
+[[faq.ref]]
+symbol = "is_valid_subtitle_language"
+match = "any(LanguageCode.from_string(part) == target_language for part in subtitle_parts)"
+label = "Any part of the name may name the language"
+
+[[faq.ref]]
+symbol = "_read_subtitle_dir"
+match = "entry.name.endswith(_SUBTITLE_EXTENSIONS)"
+label = "Only these extensions are listed"
+
+[[faq.ref]]
+symbol = "has_external_subtitle_in_language"
+match = "if recursion:"
+label = "One level of subfolders"
+
+[[faq]]
+id = "forced-subtitles"
+question = "Do forced subtitles count as a subtitle?"
+answer = [
+  "Not by default. A forced track only covers a few lines, so with `IGNORE_FORCED_SUBTITLES` on (the default) it does not stop Subgen from transcribing.",
+  "For embedded streams this means the stream's forced flag. For sidecar files it means a `forced` part in the name, so `Movie.en.forced.srt` and `Movie.forced.en.srt` are both ignored. A forced track whose name does not say so (`Movie.en.srt` holding only forced lines) cannot be told apart and counts.",
+  "The same setting applies to checks 2, 5a and 5b, which look at embedded subtitle languages. Turn it off to let forced tracks count everywhere.",
+]
+settings = ["IGNORE_FORCED_SUBTITLES"]
+steps = ["4", "2", "5a", "5b"]
+
+[[faq.ref]]
+symbol = "has_internal_subtitle_in_language"
+match = "if ignore_forced_subtitles and is_forced:"
+label = "Embedded forced streams are skipped"
+
+[[faq.ref]]
+symbol = "get_subtitle_languages"
+match = "if ignore_forced_subtitles and stream['disposition'].get('forced', 0) == 1:"
+label = "Same rule for the embedded language list"
+
+[[faq.ref]]
+symbol = "has_external_subtitle_in_language"
+match = 'any(part.lower() == "forced" for part in subtitle_parts)'
+label = "A forced part in a sidecar name"
+
+[[faq]]
+id = "subgen-skip-marker"
+question = "What does a .subgen_skip file do?"
+answer = [
+  "A file named `.subgen_skip` in a folder makes Subgen leave that folder and everything below it alone.",
+  "It is honoured by the startup scan, by `/batch` and by the folder watcher. It is not checked for webhook requests from Plex, Jellyfin, Emby or Tautulli, or for uploads: those name a file directly and go straight to the admission steps.",
+  "The marker is looked for in the file's folder and each parent folder, so one marker in a show's folder covers every season.",
+]
+settings = ["TRANSCRIBE_FOLDERS", "MONITOR"]
+flows = ["watcher", "startup"]
+
+[[faq.ref]]
+symbol = "_is_in_skipped_dir"
+match = "os.path.exists(os.path.join(check, SKIP_MARKER))"
+label = "The marker is looked for in each parent folder"
+
+[[faq.ref]]
+symbol = "_walk_unskipped"
+match = "if SKIP_MARKER in files:"
+label = "The startup scan and /batch prune the folder"
+
+[[faq.ref]]
+symbol = "NewFileHandler.create_subtitle"
+match = "if _is_in_skipped_dir(file_path):"
+label = "The watcher checks before admitting"
+
+[[faq]]
+id = "translate-target"
+question = "Why does translate mode look for an English subtitle?"
+answer = [
+  "With `TRANSCRIBE_OR_TRANSLATE=translate` Subgen always produces English, whatever the audio language. So every skip check that compares a subtitle language, and the output name, use English instead of the audio language.",
+  "A Japanese video with `Movie.jpn.srt` next to it is still queued in translate mode, because the English subtitle does not exist. The same video with `Movie.eng.srt` is skipped.",
+  "`SUBTITLE_LANGUAGE_NAME` replaces the language part of the output name, but the language Subgen looks for stays English.",
+]
+settings = ["TRANSCRIBE_OR_TRANSLATE", "SUBTITLE_LANGUAGE_NAME", "SKIP_IF_TARGET_SUBTITLES_EXIST"]
+steps = ["4", "recheck"]
+
+[[faq.ref]]
+symbol = "should_skip_file"
+match = "target_language = LanguageCode.ENGLISH"
+label = "Skip checks look for English"
+
+[[faq.ref]]
+symbol = "define_subtitle_language_naming"
+match = "language = LanguageCode.ENGLISH"
+label = "The output is named with English"
+
+[[faq.ref]]
+symbol = "_planned_subtitle_exists"
+match = "language = LanguageCode.ENGLISH"
+label = "The recheck does the same"
+
+[[faq]]
+id = "restart"
+question = "What survives a restart?"
+answer = [
+  "**Queued file jobs.** Jobs from folder scans and from Plex, Jellyfin, Emby and Tautulli webhooks are saved to `QUEUE_FILE` and queued again at startup. They go through the normal admission steps again, so a file that got a subtitle meanwhile, or no longer exists, is dropped. Saves are coalesced for about a second, so a crash can lose the last jobs added.",
+  "**Not saved:** uploads (Bazarr's requests; Bazarr retries those itself) and the Plex and Jellyfin tokens, which are read from the settings again.",
+  "**Probe results.** Stream facts (codecs, language tags, forced flags) are cached in the sqlite file `PROBE_CACHE_PATH`, keyed by path, size and modification time, so unchanged files are not probed again. Skip decisions are never cached. If sqlite cannot be used, the cache stays in memory and is lost on restart.",
+  "**Not kept:** files the watcher was still waiting on to settle. The startup scan finds them again unless `SKIP_STARTUP_SCAN` is on.",
+]
+settings = ["QUEUE_FILE", "PROBE_CACHE_PATH", "SKIP_STARTUP_SCAN"]
+flows = ["storage"]
+
+[[faq.ref]]
+symbol = "restore_queue"
+match = "saved = task_queue.take_saved()"
+label = "Saved jobs are admitted again at startup"
+
+[[faq.ref]]
+symbol = "_persist_record"
+match = 'if "audio_content" in item or item.get("type", "transcribe") not in _PERSIST_TYPES:'
+label = "Uploads and other job types are not saved"
+
+[[faq.ref]]
+symbol = "DeduplicatedQueue._write_loop"
+match = "os.replace(tmp, self._persist_path)"
+label = "The queue file is rewritten atomically"
+
+[[faq.ref]]
+symbol = "_ProbeCache._disable_db"
+match = "self._db_failed = True"
+label = "The probe cache drops to memory only when sqlite fails"
+
+[[faq]]
+id = "watcher-limits"
+question = "Why did the watcher not pick up my file?"
+answer = [
+  "The watcher only runs with `MONITOR` on, for files under `TRANSCRIBE_FOLDERS`. A new file must stop changing (size and modification time) for `WATCH_SETTLE_SECONDS` before it is checked, so a slow copy is not probed half-written. A file that the writing program still has locked waits another window.",
+  "On network shares, FUSE mounts and unknown filesystems the watcher polls folders instead of using filesystem events. Polling compares folder listings, so it does not see a file rewritten in place under the same name, or a file that grows again after it was queued. Give a slow writer a temporary name until it finishes.",
+  "A folder tree with too many subfolders for `fs.inotify.max_user_watches` is polled too, and a tree that outgrows the limit while running is moved to polling. `WATCH_MODE` forces events or polling.",
+]
+user_answer = [
+  "The watcher only runs when MONITOR is on, and only watches folders listed in TRANSCRIBE_FOLDERS. A new file must stop changing for WATCH_SETTLE_SECONDS before it is checked. If another program still has the file open, it waits for another settle period.",
+  "On network shares and some other filesystems, the watcher checks folder listings on a timer. It may miss a file rewritten under the same name or one that grows after it was queued. Give a slow writer a temporary name until it finishes.",
+  "If a folder tree exceeds the operating system's file-watch limit, the watcher switches to checking folder listings on a timer. WATCH_MODE can choose event-based watching or timed checks.",
+]
+settings = ["MONITOR", "WATCH_SETTLE_SECONDS", "WATCH_MODE", "TRANSCRIBE_FOLDERS"]
+flows = ["watcher"]
+
+[[faq.ref]]
+symbol = "_settle_files"
+match = "if now - last_event < WATCH_SETTLE_SECONDS:"
+label = "The file must stay unchanged for the settle window"
+
+[[faq.ref]]
+symbol = "_still_being_written"
+match = "return e.errno == errno.EBUSY"
+label = "A locked file waits another window"
+
+[[faq.ref]]
+symbol = "_watch_mode"
+match = 'value = os.getenv("WATCH_MODE", "auto")'
+label = "WATCH_MODE chooses events or polling"
+
+[[faq.ref]]
+symbol = "_poll_instead"
+match = "now has more folders than"
+label = "A tree that outgrows the inotify limit moves to polling"
+
+[[faq]]
+id = "unknown-language"
+question = "What happens when the audio language is unknown?"
+answer = [
+  "Subgen picks the language in this order: a language forced by the request, `FORCE_DETECTED_LANGUAGE_TO`, the first language in `PREFERRED_AUDIO_LANGUAGES` that an audio track has, then the language of the default audio track. If none gives a language, it is unknown.",
+  "Then check 2 applies: `SKIP_UNKNOWN_LANGUAGE` skips the file, and `SKIP_IF_NO_LANGUAGE_BUT_SUBTITLES_EXIST` skips it when it has embedded subtitles. With neither, check 4 treats any sidecar subtitle as coverage.",
+  "With `SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE` on, an unknown language queues a detection job first; the result decides the language of the transcription. If `SUBTITLE_LANGUAGE_NAME` is set, check 4 looks only for that named output instead of any subtitle.",
+]
+settings = ["SKIP_UNKNOWN_LANGUAGE", "SKIP_IF_NO_LANGUAGE_BUT_SUBTITLES_EXIST", "SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE", "FORCE_DETECTED_LANGUAGE_TO", "PREFERRED_AUDIO_LANGUAGES", "SUBTITLE_LANGUAGE_NAME"]
+steps = ["gate-audio-language", "2", "4"]
+flows = ["admission"]
+
+[[faq.ref]]
+symbol = "choose_transcribe_language"
+match = "preferred_track_language = find_language_audio_track(audio_tracks, preferred_audio_languages)"
+label = "The preferred audio language is looked for"
+
+[[faq.ref]]
+symbol = "should_skip_file"
+match = "if skip_unknown_language:"
+label = "Check 2: skip when the language is unknown"
+
+[[faq.ref]]
+symbol = "gen_subtitles_queue"
+match = "if not force_language and should_whisper_detect_audio_language:"
+label = "A detection job is queued first"
+
+[[faq]]
+id = "recheck"
+question = "Why was a queued file skipped when the worker reached it?"
+answer = [
+  "A job can wait hours behind a backlog. When a worker takes it, Subgen looks once more for a subtitle that appeared meanwhile, and skips the job with \"a subtitle appeared while the job waited in the queue\".",
+  "Only checks 1 (an `.lrc` for an audio file) and 4 (a subtitle in the target language) are repeated, and only while `SKIP_IF_TARGET_SUBTITLES_EXIST` is on. The other skip rules ran at admission and are not second-guessed.",
+  "A job whose caller is waiting for the result (an upload) is not rechecked.",
+]
+settings = ["SKIP_IF_TARGET_SUBTITLES_EXIST", "LRC_FOR_AUDIO_FILES"]
+steps = ["recheck", "4"]
+
+[[faq.ref]]
+symbol = "transcription_worker"
+match = "_planned_subtitle_exists(task['path'], task['force_language'], task['transcribe_or_translate'])"
+label = "The worker rechecks before transcribing"
+
+[[faq.ref]]
+symbol = "_planned_subtitle_exists"
+match = "if not skip_if_target_subtitle_exists:"
+label = "Off when SKIP_IF_TARGET_SUBTITLES_EXIST is off"
+
+[[faq]]
+id = "force-differs"
+question = "How is forcing a file different from queueing it normally?"
+answer = [
+  "Forcing queues the file without running the skip rules, so a file that a rule would skip is transcribed anyway. It still needs the file to exist and to have usable audio.",
+  "It never overwrites: if the subtitle file Subgen would write already exists, forcing is refused and says which file to remove or rename. Other subtitles (embedded ones, or a sidecar under another name such as Bazarr's `Movie.en.srt`) do not block a forced job, because it writes Subgen's own file name beside them.",
+  "The `Check a real file` tab shows the exact command for a file, with the key read from `$SUBGEN_API_KEY`.",
+]
+user_answer = [
+  "Forcing queues a file without checking the skip rules. The file still has to exist and contain usable audio.",
+  "Forcing never replaces the subtitle Subgen plans to create. If that file already exists, the request is refused and tells you which file to remove or rename first. Other subtitles do not block it, because the forced job creates Subgen's own output file alongside them.",
+  "The Check a real file tab shows the command for one file and reads the API key from your machine's environment.",
+]
+unanchored = "The /force endpoint is not in the code this page was built from, so there is nothing to link to yet."

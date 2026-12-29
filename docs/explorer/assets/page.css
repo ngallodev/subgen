@@ -262,3 +262,24 @@ fieldset.sim-group { min-width: 0; }
 .sim-group select, .sim-group input[type="text"] { max-width: 100%; }
 .row-line select { flex: 1 1 8rem; }
 .set-row { flex-wrap: wrap; }
+
+/* check a real file, FAQ */
+.copybox { margin-bottom: var(--s2); max-width: 100ch; }
+.copybar { display: flex; align-items: center; gap: var(--s1); margin-bottom: 4px; }
+dl.fields { display: grid; grid-template-columns: max-content minmax(0, 70ch); gap: var(--s1) var(--s2); margin: var(--s1) 0 var(--s2); }
+dl.fields dt, dl.fields dd { margin: 0; }
+.faq { max-width: 80ch; }
+.faq-item { border: 1px solid var(--border); border-radius: 8px; margin-bottom: var(--s1); background: var(--surface); }
+.faq-item > summary { cursor: pointer; padding: var(--s1) var(--s2); font-weight: 600; }
+.faq-item.hl { border-color: var(--accent); }
+.faq-body { padding: 0 var(--s2) var(--s1); }
+.faq-links { margin: var(--s0) 0; }
+@media (max-width: 720px) { dl.fields { grid-template-columns: minmax(0, 1fr); } }
+.copybar .copy-label { flex: 1; }
+.copybar .small:not(.copy-label) { flex: none; }
+.faq-item { scroll-margin-top: 120px; }
+ul.plain { list-style: none; margin: var(--s0) 0 0; padding: 0; }
+ul.plain li { margin-bottom: 2px; }
+.nowrap { white-space: nowrap; }
+pre.code code { padding: 0; background: none; border: 0; }
+.prose code, .lead code, .note code, dd code, h3 code { white-space: nowrap; }
