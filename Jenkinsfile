@@ -5,6 +5,7 @@ pipeline {
     disableConcurrentBuilds()
     buildDiscarder(logRotator(numToKeepStr: '30'))
     timeout(time: 5, unit: 'HOURS')
+    skipDefaultCheckout(true)
   }
   parameters {
     string(name: 'GIT_REF', defaultValue: '', description: 'Optional branch, tag, or PR ref to test. Empty uses the polled SCM revision.')
@@ -31,21 +32,21 @@ pipeline {
     }
     stage('Install Linux test tools') {
       agent { label 'built-in' }
-      steps { sh 'sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null' }
+      steps { sh 'docker version >/dev/null' }
     }
     stage('Linux tests') {
       parallel {
         stage('Python 3.11') {
           agent { label 'built-in' }
-          steps { sh 'python3.11 -m venv .venv311 && .venv311/bin/pip install -q -r requirements-test.txt && .venv311/bin/pytest tests/ -v --tb=short --timeout=60' }
+          steps { sh "docker run --rm -v \"$PWD:/w\" -w /w python:3.11-bookworm bash -lc 'apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null && pip install -q -r requirements-test.txt && pytest tests/ -v --tb=short --timeout=60'" }
         }
         stage('Python 3.12') {
           agent { label 'built-in' }
-          steps { sh 'python3.12 -m venv .venv312 && .venv312/bin/pip install -q -r requirements-test.txt && .venv312/bin/pytest tests/ -v --tb=short --timeout=60' }
+          steps { sh "docker run --rm -v \"$PWD:/w\" -w /w python:3.12-bookworm bash -lc 'apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null && pip install -q -r requirements-test.txt && pytest tests/ -v --tb=short --timeout=60'" }
         }
         stage('Lint') {
           agent { label 'built-in' }
-          steps { sh 'python3 -m pip install --user ruff==0.15.12 && ruff check --ignore E402,PLW1508 subgen.py language_code.py && ruff check --select I --ignore E402,PLW1508 subgen.py language_code.py' }
+          steps { sh "docker run --rm -v \"$PWD:/w\" -w /w python:3.11-slim bash -lc 'pip install -q ruff==0.15.12 && ruff check --ignore E402,PLW1508 subgen.py language_code.py && ruff check --select I --ignore E402,PLW1508 subgen.py language_code.py'" }
         }
       }
     }
@@ -197,6 +198,6 @@ pipeline {
     }
   }
   post {
-    always { archiveArtifacts artifacts: 'out-arm64.txt, .pytest_cache/**', allowEmptyArchive: true }
+    always { node('built-in') { archiveArtifacts artifacts: 'out-arm64.txt, .pytest_cache/**', allowEmptyArchive: true } }
   }
 }
