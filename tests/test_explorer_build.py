@@ -77,7 +77,7 @@ def test_flow_anchors_resolve_on_the_current_code():
 def test_a_broken_flow_anchor_is_reported_and_the_ci_page_marks_the_node(tmp_path):
     """Copy the generator and its inputs, rename a symbol in the spec, and see both modes."""
     import shutil
-    for name in ("subgen.py", "launcher.py", "entrypoint.sh", "README.md"):
+    for name in ("subgen.py", "language_code.py", "launcher.py", "entrypoint.sh", "README.md"):
         shutil.copy(ROOT / name, tmp_path / name)
     shutil.copytree(ROOT / "tools", tmp_path / "tools", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(ROOT / "docs" / "explorer", tmp_path / "docs" / "explorer")
@@ -94,8 +94,31 @@ def test_a_broken_flow_anchor_is_reported_and_the_ci_page_marks_the_node(tmp_pat
     ci = subprocess.run([sys.executable, script, "--ci", "--out", str(out)], cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert ci.returncode == 0, ci.stderr
     assert "The code this step describes was not found." in out.read_text(encoding="utf-8")
+# --------------------------------------------------------------------------
+# Simulator fingerprint drift
+
+def test_an_out_of_date_simulator_step_is_reported_and_the_ci_page_marks_it(tmp_path):
+    """Change a recorded fingerprint in a copy of checks.js: the build reports it, --ci still builds."""
+    import shutil
+    for name in ("subgen.py", "language_code.py", "launcher.py", "entrypoint.sh", "README.md"):
+        shutil.copy(ROOT / name, tmp_path / name)
+    shutil.copytree(ROOT / "tools", tmp_path / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(ROOT / "docs" / "explorer", tmp_path / "docs" / "explorer")
+    js = tmp_path / "docs" / "explorer" / "assets" / "checks.js"
+    text = js.read_text(encoding="utf-8")
+    assert '"3b": { run: check3b, fingerprint: "sha256:' in text
+    js.write_text(re.sub(r'("3b": \{ run: check3b, fingerprint: "sha256:)[0-9a-f]{4}', r"\g<1>0000", text, count=1), encoding="utf-8")
+    script = str(tmp_path / "tools" / "build_explorer.py")
+    strict = subprocess.run([sys.executable, script, "--check"], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert strict.returncode == 1 and "simulator-changed" in strict.stderr
+    out = tmp_path / "ci.html"
+    ci = subprocess.run([sys.executable, script, "--ci", "--out", str(out)], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert ci.returncode == 0, ci.stderr
+    assert "may be out of date" in out.read_text(encoding="utf-8")
 
 
+# --------------------------------------------------------------------------
+# Audience modes. End user mode draws only model["user"], which tools/explorer/audience.py builds by allow-list.
 # --------------------------------------------------------------------------
 # Audience modes. End user mode draws only model["user"], which tools/explorer/audience.py builds by allow-list.
 
@@ -250,6 +273,19 @@ def test_end_user_mode_in_a_browser_shows_no_source_links_line_numbers_or_excerp
             page.goto(url + "#/" + "/".join([tab] + parts) + "?mode=user")
             page.wait_for_function("document.documentElement.getAttribute('data-mode') === 'user'")
             assert page.evaluate(LEAKS_JS) == [], (tab, parts)
+        sys.path.insert(0, str(ROOT / "tools"))
+        from explorer import audience, extract
+        spec = extract.load_spec(ROOT)
+        symbols = audience.symbol_names((ROOT / "subgen.py").read_text(encoding="utf-8"))
+        allowed = set(spec["user"]["allowed_terms"])
+        page.goto(url + "#/simulator?mode=user")
+        page.wait_for_function("document.documentElement.getAttribute('data-mode') === 'user'")
+        presets = page.locator(".sim-form .chips button")
+        for i in range(presets.count()):
+            presets.nth(i).click()
+            assert page.evaluate(LEAKS_JS) == [], ("simulator preset", i)
+            result_text = page.locator(".sim-results").inner_text()
+            assert audience.code_tokens(result_text, symbols, allowed) == [], (i, result_text)
         # search finds settings and plain steps, never function names
         page.fill("#search-input", "should_skip_file")
         assert page.evaluate("document.querySelectorAll('#search-results a').length") == 0

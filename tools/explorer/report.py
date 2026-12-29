@@ -115,6 +115,8 @@ def agent_prompt(bad):
         "- Never write line numbers, defaults or setting lists into the spec or assets. They come from extraction.",
         "- Never update a fingerprint in docs/explorer/spec.toml before re-reading the changed Python (the check and the "
         "functions it calls) and updating that entry's `explain` text if the behavior changed.",
+        "- Never update a fingerprint in docs/explorer/assets/checks.js before re-reading the changed Python and making the matching "
+        "function in checks.js agree with it. python tools/build_explorer.py --test runs the parity test that shows disagreements.",
         "- Never add an entry to [settings.ignore] without a one-line reason taken from the code.",
         "- Never delete a spec entry to clear an error unless the code it describes is gone.",
         "",

@@ -2,7 +2,7 @@
 (function () {
   "use strict";
   var EX = window.EX, h = EX.h;
-  [["simulator", "Simulator"], ["check-a-file", "Check a real file"], ["faq", "FAQ"]].forEach(function (t) {
+  [["check-a-file", "Check a real file"], ["faq", "FAQ"]].forEach(function (t) {
     EX.tabs[t[0]] = {
       build: function (root) {
         root.appendChild(EX.frag(h("h2", null, t[1]),

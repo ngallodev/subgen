@@ -8,7 +8,7 @@
 
 - [ ] 2.1 `render.py` page shell (light/dark, no network), settings reference with search, groups, legacy aliases and the checks that read each setting.
 - [ ] 2.2 Generated skip-rule chain from the extracted checks and gates, with fingerprint validation guarding the `explain` text. (The JS simulator and parity test were dropped by decision; per-file answers come from `/explain`.)
-- [ ] 2.4 Remove `docs/skip-logic-calculator.html`.
+- [ ] 2.4 Remove `docs/skip-logic-calculator.html`. Deferred: kept for now (design.md, 2026-12-29).
 
 ## 3. Flows
 

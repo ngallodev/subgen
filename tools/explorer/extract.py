@@ -19,6 +19,8 @@ LAUNCHER = "launcher.py"
 ENTRYPOINT = "entrypoint.sh"
 README = "README.md"
 SPEC = "docs/explorer/spec.toml"
+LANGUAGE_CODE = "language_code.py"
+CHECKS_JS = "docs/explorer/assets/checks.js"
 
 README_SECTION = "Configuration (Environment Variables)"
 
@@ -986,6 +988,43 @@ def extract_readme(text):
 # --------------------------------------------------------------------------
 # spec.toml (only the parts phase 1 needs)
 
+def _literal_assign(tree, name):
+    for st in tree.body:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and st.targets[0].id == name:
+            value = ast.literal_eval(st.value)
+            return list(value) if isinstance(value, tuple) else value
+    raise ValueError(f"module-level literal {name} not found in subgen.py")
+
+
+def extract_literals(source):
+    """The extension lists the simulator needs, read from subgen.py as literals."""
+    tree = ast.parse(source)
+    return {"video_extensions": _literal_assign(tree, "VIDEO_EXTENSIONS"),
+            "audio_extensions": _literal_assign(tree, "AUDIO_EXTENSIONS"),
+            "subtitle_extensions": _literal_assign(tree, "_SUBTITLE_EXTENSIONS")}
+
+
+def extract_languages(source):
+    """Rows of the LanguageCode enum in file order: name, iso_639_1, iso_639_2_t, iso_639_2_b, name_en, name_native.
+
+    The NONE member (all None) is left out; callers treat "no language" separately.
+    """
+    tree = ast.parse(source)
+    cls = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LanguageCode"), None)
+    if cls is None:
+        raise ValueError(f"class LanguageCode not found in {LANGUAGE_CODE}")
+    rows = []
+    for st in cls.body:
+        if (isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)
+                and isinstance(st.value, ast.Tuple) and len(st.value.elts) == 5
+                and all(isinstance(e, ast.Constant) for e in st.value.elts)):
+            values = [e.value for e in st.value.elts]
+            if all(v is None for v in values):
+                continue
+            rows.append([st.targets[0].id] + values)
+    return rows
+
+
 def load_spec(root):
     path = Path(root) / SPEC
     with open(path, "rb") as fh:
@@ -1018,5 +1057,7 @@ def extract_all(root, readme_path=None):
         "gates": gates,
         "recheck": recheck,
         "readme": readme_rows,
+        "languages": extract_languages((root / LANGUAGE_CODE).read_text(encoding="utf-8")),
+        "literals": extract_literals(subgen_src),
         "_subgen_source": subgen_src,
     }

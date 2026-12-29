@@ -198,3 +198,7 @@ A persistent switch in the page header picks the audience: **End user** (the def
 ## Branch to build from (2026-12-29, user)
 
 The spec `[page] ref` defaults to `main`. `--ref` and the workflow's `ref` input override that default for source links and the version note. The end user version note names the ref used.
+
+## Skip logic calculator kept (2026-12-29, user)
+
+`docs/skip-logic-calculator.html` stays in the repository, unchanged, and the README keeps its link to it next to the Logic Explorer. This overrides the earlier plan to remove it (proposal, task 2.4). Its rules are written by hand and are not checked against the code; the Simulator tab is the checked replacement. Removing it is left for a later change.

@@ -281,6 +281,7 @@ def validate(data, spec, root, readme_path=None):
     findings.extend(validate_skip_rules(data, spec))
     findings.extend(validate_page_config(spec))
     findings.extend(validate_readme_link(spec, "\n".join(readme_lines)))
+    findings.extend(validate_simulator(data, (root / extract.CHECKS_JS).read_text(encoding="utf-8")))
     from . import flows  # imported here: flows builds on Finding
     names = {s["name"] for s in data["settings"]}
     findings.extend(flows.resolve(spec, data["_subgen_source"], names)[1])
@@ -564,3 +565,67 @@ def validate_readme_link(spec, readme_text):
         why="Users find the explorer through the README.",
         fix=[f"Point the explorer link in README.md at {url}, or update published_url in {extract.SPEC} if the page moved."],
         edit=[extract.README, extract.SPEC], sort_key=("readme", "published_url", 0), needs_review=True)]
+
+
+# --------------------------------------------------------------------------
+# simulator: docs/explorer/assets/checks.js mirrors the skip rules; each step records the fingerprint it was written against
+
+JS_BLOCK = re.compile(r"/\* explorer:(checks|gates|recheck):begin \*/(.*?)/\* explorer:\1:end \*/", re.S)
+JS_ENTRY = re.compile(r'(?:"([\w.]+)"\s*:|const (RECHECK)\s*=)\s*\{\s*run:\s*\w+,\s*fingerprint:\s*"(sha256:[0-9a-f]+)"')
+SIM_PREFIX = {"checks": "check:", "gates": "gate:"}
+
+
+def js_fingerprints(js_text):
+    """{"check:4": fingerprint, "gate:has_audio": ..., "recheck": ...} as written in the marked blocks of checks.js."""
+    out = {}
+    for m in JS_BLOCK.finditer(js_text):
+        kind = m.group(1)
+        for e in JS_ENTRY.finditer(m.group(2)):
+            key = "recheck" if kind == "recheck" else SIM_PREFIX[kind] + e.group(1)
+            out[key] = e.group(3)
+    return out
+
+
+def code_fingerprints(data):
+    out = {"check:" + c["id"]: c["fingerprint"] for c in data["skip"]["checks"] if not c["header_only"]}
+    out.update({"gate:" + g["id"]: g["fingerprint"] for g in data["gates"]["gates"]})
+    out["recheck"] = data["recheck"]["fingerprint"]
+    return out
+
+
+def sim_label(key):
+    if key == "recheck":
+        return "the dequeue recheck (_planned_subtitle_exists)"
+    kind, ident = key.split(":", 1)
+    return f"{kind} {ident}"
+
+
+def validate_simulator(data, js_text):
+    js, code = js_fingerprints(js_text), code_fingerprints(data)
+    out = []
+    for key in sorted(set(js) | set(code)):
+        label = sim_label(key)
+        where = [f"{extract.CHECKS_JS} (the marked block for {label})"]
+        if key not in js:
+            name, title = "simulator-added", f"The simulator has no model of {label}"
+            expected, found = f"An entry for {label} with its fingerprint.", "no entry"
+            fix = ["Read the new code in subgen.py, add a function for it to checks.js and an entry in the marked block with the fingerprint "
+                   f"{code[key]}.", "Run `python tools/build_explorer.py --test`: the parity test shows where the model and the code disagree."]
+        elif key not in code:
+            name, title = "simulator-removed", f"The simulator models {label}, which the code no longer has"
+            expected, found = "Entries only for steps that exist in subgen.py.", "an entry for a removed step"
+            fix = ["Remove the function and its entry from checks.js."]
+        elif js[key] != code[key]:
+            name, title = "simulator-changed", f"{label} changed since the simulator was written"
+            expected, found = f"fingerprint {code[key]}", f"fingerprint {js[key]} in checks.js"
+            fix = ["Read the changed Python for this step and its helpers (named in the Skip rules tab) and make the function in checks.js agree. "
+                   "Only then set the fingerprint in checks.js to the expected value.",
+                   "If the behaviour did not change, only the fingerprint needs updating."]
+        else:
+            continue
+        out.append(Finding(
+            category="skip-rules", name=name, severity="error", title=title, where=where, expected=expected, found=found,
+            why="Until the model is checked against the code, the simulator may answer differently from Subgen. The page marks this step "
+                "'may be out of date' and the parity test skips scenarios that depend on it.",
+            fix=fix, edit=[extract.CHECKS_JS], sort_key=("skip-rules", "sim:" + key, 0), needs_review=True, item=("sim", key)))
+    return out

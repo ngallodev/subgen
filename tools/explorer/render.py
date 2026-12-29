@@ -26,7 +26,7 @@ TABS = [
     {"id": "settings", "label": "Settings", "audience": "both"},
     {"id": "faq", "label": "FAQ", "audience": "both"},
 ]
-JS_FILES = ["core.js", "tab-overview.js", "tab-settings.js", "tab-skip-rules.js", "tab-flows.js", "tab-placeholders.js", "boot.js"]
+JS_FILES = ["core.js", "tab-overview.js", "tab-settings.js", "tab-skip-rules.js", "checks.js", "tab-simulator.js", "tab-flows.js", "tab-placeholders.js", "boot.js"]
 
 CONVERTER_NAMES = {
     "convert_to_bool": "boolean",
@@ -269,6 +269,44 @@ def skip_model(data, spec, review):
     return {"stages": stages, "steps": steps, "skip_gate_line": skip_gate["line"] if skip_gate else skip["line"]}
 
 
+def sim_model(data, review):
+    """What the Simulator tab needs: language and extension data, the settings the modelled steps read with their code
+    defaults, and which modelled steps are out of date."""
+    names = set()
+    for item in data["gates"]["gates"] + data["skip"]["checks"] + [data["recheck"]]:
+        names.update(item["settings"], item["settings_via_helpers"])
+    # name_subtitle() builds the expected output name from these; checks 4 and the recheck compare it with the folder
+    names.update(["SHOW_IN_SUBNAME_SUBGEN", "SHOW_IN_SUBNAME_MODEL", "WHISPER_MODEL", "SUBTITLE_LANGUAGE_NAMING_TYPE", "SUBTITLE_LANGUAGE_NAME",
+                  "TRANSCRIBE_OR_TRANSLATE"])
+    by_name = {}
+    for s in data["settings"]:
+        by_name.setdefault(s["name"], s)
+    readme = {}
+    for row in data["readme"]:
+        for n in row["names"]:
+            readme.setdefault(n, row)
+    settings = []
+    for name in sorted(names):
+        s = by_name[name]
+        d = s["default"]
+        boolean = "convert_to_bool" in s["converters"]
+        if d["kind"] == "literal":
+            default = bool(d["value"]) if boolean else ("" if d["value"] is None else str(d["value"]))
+        else:
+            default = False if boolean else ""
+        if name == "WHISPER_MODEL":
+            # DEFAULT_WHISPER_MODEL is 'medium-q8_0' on the CPU backend and 'medium' otherwise; the page models the default one
+            m = re.search(r"^DEFAULT_WHISPER_MODEL = .* else '([^']+)'", data["_subgen_source"], re.M)
+            default = m.group(1) if m else ""
+        settings.append({"name": name, "kind": "bool" if boolean else "text", "default": default,
+                         "computed": d["kind"] != "literal", "description": plain_readme(readme[name]["description"]) if name in readme else ""})
+    stale = {f.item[1]: "This step of the model may be out of date: the code changed since it was written."
+             for f in review if f.item and f.item[0] == "sim"}
+    return {"languages": data["languages"], "video_extensions": data["literals"]["video_extensions"],
+            "audio_extensions": data["literals"]["audio_extensions"], "subtitle_extensions": data["literals"]["subtitle_extensions"],
+            "settings": settings, "stale": stale}
+
+
 def review_model(review):
     return [{"category": f.category, "name": f.name, "title": f.title, "where": f.where[0] if f.where else "",
              "item": list(f.item)} for f in sorted(review, key=lambda f: (f.sort_key, f.title))]
@@ -315,6 +353,7 @@ def dev_model(data, spec, source, review):
         "sections": sections,
         "skip": skip_model(data, spec, review),
         "review": review_model(review),
+        "sim": sim_model(data, review),
         "flows": flows.resolve(spec, source["subgen_text"], {s["name"] for s in settings})[0],
     }
 
