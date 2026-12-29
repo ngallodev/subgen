@@ -65,7 +65,35 @@ def test_page_is_self_contained_and_never_uses_innerhtml(tmp_path):
     assert build(out).returncode == 0
     page = out.read_text(encoding="utf-8")
     assert "innerHTML" not in page and "outerHTML" not in page and "insertAdjacentHTML" not in page
-    assert not re.search(r"<script[^>]+src=|<link\b|@import|url\(|\bfetch\(|XMLHttpRequest|WebSocket", page)
+    assert not re.search(r"<script[^>]+src=|<link\b|@import|url\((?!#|\x27#)|\bfetch\(|XMLHttpRequest|WebSocket", page)
+
+
+def test_flow_anchors_resolve_on_the_current_code():
+    result = subprocess.run([sys.executable, str(ROOT / "tools" / "build_explorer.py"), "--check"],
+                            cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert "[code-link " not in result.stderr and "[flows " not in result.stderr, result.stderr
+
+
+def test_a_broken_flow_anchor_is_reported_and_the_ci_page_marks_the_node(tmp_path):
+    """Copy the generator and its inputs, rename a symbol in the spec, and see both modes."""
+    import shutil
+    for name in ("subgen.py", "launcher.py", "entrypoint.sh", "README.md"):
+        shutil.copy(ROOT / name, tmp_path / name)
+    shutil.copytree(ROOT / "tools", tmp_path / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(ROOT / "docs" / "explorer", tmp_path / "docs" / "explorer")
+    spec = tmp_path / "docs" / "explorer" / "spec.toml"
+    text = spec.read_text(encoding="utf-8")
+    assert 'symbol = "restore_queue"' in text
+    spec.write_text(text.replace('symbol = "restore_queue"', 'symbol = "restore_the_queue"', 1), encoding="utf-8")
+    script = str(tmp_path / "tools" / "build_explorer.py")
+    strict = subprocess.run([sys.executable, script, "--check"], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert strict.returncode == 1
+    assert "flow-symbol-missing" in strict.stderr and "restore_the_queue" in strict.stderr
+    assert (tmp_path / "explorer-fix-prompt.md").exists()
+    out = tmp_path / "ci.html"
+    ci = subprocess.run([sys.executable, script, "--ci", "--out", str(out)], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert ci.returncode == 0, ci.stderr
+    assert "The code this step describes was not found." in out.read_text(encoding="utf-8")
 
 
 # --------------------------------------------------------------------------
@@ -116,7 +144,7 @@ def test_end_user_part_of_the_model_has_no_code(tmp_path):
         assert "/blob/" not in text and not re.search(r"\.py:\d|#L\d", text), (path, text)
         if path.endswith(".description"):
             continue  # README text, the user documentation itself, is shown as written
-        if re.search(r"\.(ident|id|stage|kind|level|section)$|\.affects\[\d+\]$", path):
+        if re.search(r"\.(ident|id|stage|kind|level|section|from|to|anchor)$|\.(affects|path)\[\d+\]$", path):
             continue  # ids that address an item in the URL (shared by both modes so links can switch); never drawn as text
         assert audience.code_tokens(text, symbols, allowed) == [], (path, text)
     shown = {t["id"] for t in model["tabs"] if t["audience"] != "dev"}
@@ -125,6 +153,12 @@ def test_end_user_part_of_the_model_has_no_code(tmp_path):
     assert {s["name"] for s in user["settings"]["settings"]} == {s["name"] for s in model["settings"]}
     hidden = {s["key"] for s in model["skip"]["steps"]} - {s["key"] for s in user["skip"]["steps"]}
     assert "3" in hidden  # spec.toml marks the audio-language lookup audience = "dev"
+    # flows: the storage internals are developer-only; the others keep every node, with plain labels
+    assert [f["id"] for f in user["flows"]] == [f["id"] for f in model["flows"] if f["id"] != "storage"]
+    for uf in user["flows"]:
+        df = [f for f in model["flows"] if f["id"] == uf["id"]][0]
+        assert [n["id"] for n in uf["nodes"]] == [n["id"] for n in df["nodes"]]
+        assert all(n["h"] >= 48 and len(n["lines"]) for n in uf["nodes"])
 
 
 def test_gate_route_keys_are_plain_unique_and_invalid_keys_fall_back():
@@ -184,6 +218,7 @@ def user_routes(model):
     routes = [(t["id"], []) for t in model["tabs"] if t["audience"] != "dev"]
     routes += [("skip-rules", [s["key"]]) for s in user["skip"]["steps"] if s["kind"] != "group"]
     routes += [("settings", [s["name"]]) for s in user["settings"]["settings"] if s["affects"]]
+    routes += [("flows", [f["id"], n["id"]]) for f in user["flows"] for n in f["nodes"]]
     return routes
 
 
@@ -224,10 +259,12 @@ def test_end_user_mode_in_a_browser_shows_no_source_links_line_numbers_or_excerp
         page.goto(url + "#/skip-rules/4?mode=dev")
         page.wait_for_function("document.documentElement.getAttribute('data-mode') === 'dev'")
         assert page.evaluate("document.querySelectorAll('a.src, pre.excerpt').length") > 0
-        # a link to a developer-only step switches to Developer mode and says so
-        page.goto(url + "#/skip-rules/3?mode=user")
-        page.wait_for_function("document.documentElement.getAttribute('data-mode') === 'dev'")
-        assert "Developer mode" in page.text_content("#mode-note") and page.evaluate("location.hash").endswith("?mode=dev")
+        # a link to a developer-only step or flow switches to Developer mode and says so
+        for link in ("#/skip-rules/3?mode=user", "#/flows/storage/need?mode=user"):
+            page.goto(url + "#/overview?mode=user")
+            page.goto(url + link)
+            page.wait_for_function("document.documentElement.getAttribute('data-mode') === 'dev'")
+            assert "Developer mode" in page.text_content("#mode-note") and page.evaluate("location.hash").endswith("?mode=dev")
         # the choice is saved: a bare link opens in the mode last chosen
         page.click(".mode-switch button[data-mode=dev]")
         page.goto(url + "#/settings")

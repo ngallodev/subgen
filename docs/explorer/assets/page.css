@@ -204,3 +204,30 @@ dl.facts dd { overflow-x: auto; }
 td.used-cell .used { flex-direction: column; }
 td.used-cell .used li { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; margin-bottom: var(--s0); }
 table.settings tr.row code { font-size: 0.85em; }
+
+/* flow diagrams */
+.flow-holder { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: var(--s1); }
+svg.flow-svg { display: block; max-width: 100%; height: auto; font: 13px var(--sans); }
+.flow-svg .line { stroke: var(--muted); stroke-width: 1.5; }
+.flow-svg .arrow { fill: var(--muted); } .flow-svg .arrow.on { fill: var(--accent); }
+.flow-svg .edge-label { fill: var(--muted); font-size: 12px; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
+.flow-svg .shape { fill: var(--surface); stroke: var(--border); stroke-width: 1.5; }
+.flow-svg .inner { fill: none; stroke: var(--border); stroke-width: 1; }
+.flow-svg .label { fill: var(--text); }
+.flow-svg .kind-event .shape { stroke: var(--accent); }
+.flow-svg .kind-decision .shape { fill: var(--surface2); stroke: var(--muted); }
+.flow-svg .kind-stop .shape { stroke: var(--skip); stroke-width: 2; }
+.flow-svg .kind-queue .shape, .flow-svg .kind-queue .inner { stroke: var(--accent); }
+.flow-svg .node { cursor: pointer; }
+.flow-svg .node:hover .shape, .flow-svg .node.selected .shape { fill: var(--accent-bg); }
+.flow-svg .node.selected .shape { stroke: var(--accent); stroke-width: 3; }
+.flow-svg .node:focus-visible { outline: none; }
+.flow-svg .node:focus-visible .shape { stroke: var(--focus); stroke-width: 3; stroke-dasharray: 5 3; }
+.flow-svg .node.stale .shape { stroke: var(--stale); stroke-dasharray: 6 3; }
+.flow-svg .stale-mark { fill: var(--stale); font-size: 11px; font-weight: 600; }
+.flow-svg .on .shape { stroke: var(--accent); stroke-width: 3; }
+.flow-svg .edge.on .line { stroke: var(--accent); stroke-width: 3; }
+.flow-svg .dim { opacity: 0.3; }
+.flow-legend { list-style: none; display: flex; flex-wrap: wrap; gap: var(--s2); margin: 0 0 var(--s2); padding: 0; font-size: 13px; color: var(--muted); }
+.flow-legend li { display: flex; align-items: center; gap: var(--s0); }
+.flow-legend svg { display: inline-block; }

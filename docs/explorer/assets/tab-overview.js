@@ -33,8 +33,10 @@
           h("h3", { id: "review-h" }, "Needs review (" + review.length + ")"),
           h("p", { class: "muted" }, "The code and the written text disagree for these items, so the text may be out of date."),
           h("ul", null, review.map(function (f) {
-            var target = f.item.length ? (f.item[0] === "check" ? f.item[1] : f.item[0] === "recheck" ? "recheck" : EX.gateKey(f.item[1])) : null;
-            return h("li", null, f.item.length ? h("a", { href: EX.hash("skip-rules", target) }, f.title) : f.title,
+            var link = null;
+            if (f.item.length && f.item[0] === "flow") link = EX.hash("flows", f.item[1].split(":"));
+            else if (f.item.length) link = EX.hash("skip-rules", f.item[0] === "check" ? f.item[1] : f.item[0] === "recheck" ? "recheck" : EX.gateKey(f.item[1]));
+            return h("li", null, link ? h("a", { href: link }, f.title) : f.title,
               h("span", { class: "muted small" }, " (" + f.category + ", " + f.name + ")"));
           })));
       }

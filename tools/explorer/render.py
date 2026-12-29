@@ -8,7 +8,7 @@ Output is deterministic: sorted iteration, no timestamps, `\\n` line endings, as
 import json
 import re
 
-from . import audience, extract, validate
+from . import audience, extract, flows, validate
 
 ASSETS = "docs/explorer/assets"
 PAGE_PATH = "explorer.html"
@@ -26,7 +26,7 @@ TABS = [
     {"id": "settings", "label": "Settings", "audience": "both"},
     {"id": "faq", "label": "FAQ", "audience": "both"},
 ]
-JS_FILES = ["core.js", "tab-overview.js", "tab-settings.js", "tab-skip-rules.js", "tab-placeholders.js", "boot.js"]
+JS_FILES = ["core.js", "tab-overview.js", "tab-settings.js", "tab-skip-rules.js", "tab-flows.js", "tab-placeholders.js", "boot.js"]
 
 CONVERTER_NAMES = {
     "convert_to_bool": "boolean",
@@ -305,6 +305,7 @@ def user_findings(data, spec):
 
 def dev_model(data, spec, source, review):
     """Everything the page shows in Developer mode."""
+    source = dict(source, subgen_text=data["_subgen_source"])
     settings, sections = settings_model(data)
     return {
         "meta": {"sha256": source["sha256"], "repo_url": source["repo_url"], "ref": source["ref"],
@@ -314,6 +315,7 @@ def dev_model(data, spec, source, review):
         "sections": sections,
         "skip": skip_model(data, spec, review),
         "review": review_model(review),
+        "flows": flows.resolve(spec, source["subgen_text"], {s["name"] for s in settings})[0],
     }
 
 

@@ -221,6 +221,61 @@ def settings_user(settings, sections, skip_steps, spec):
     return {"settings": out, "sections": list(sections)}
 
 
+GENERIC_NODE = {"event": "Start", "decision": "Decision", "action": "Step", "stop": "Stops here", "queue": "Queue"}
+
+
+def node_label(node, symbols, allowed):
+    """The end user label of a flow node; flows.py lays the diagram out with it. A label that names code falls back to
+    the kind of step (flows_user reports it)."""
+    text = node.get("user_label") or node.get("label", "")
+    return GENERIC_NODE.get(node.get("kind"), "Step") if code_tokens(text, symbols, allowed) else text
+
+
+def flows_user(ctx, flows_model, spec):
+    """Flows end users see: plain labels, explanations, settings and the shared geometry. No symbol, line or excerpt.
+    A flow marked audience = "dev" is left out whole; nodes are never hidden one by one."""
+    spec_flows = {f.get("id"): f for f in spec.get("flow", [])}
+    out = []
+    for f in flows_model:
+        sf = spec_flows.get(f["id"], {})
+        where = f"{extract.SPEC} [[flow]] id = \"{f['id']}\""
+        if ctx.audience(where, sf) == "dev":
+            continue
+        snodes = {n.get("id"): n for n in sf.get("node", [])}
+        nodes = []
+        for n in f["nodes"]:
+            sn = snodes.get(n["id"], {})
+            nw = f"{extract.SPEC} flow \"{f['id']}\" node \"{n['id']}\""
+            if "audience" in sn:
+                ctx._finding("node-audience", f"Flow node {f['id']}:{n['id']} sets audience", nw,
+                             "audience is set on a whole flow, not on one node.", repr(sn["audience"]),
+                             "Hiding one node would leave a hole in the diagram and break its edges; the node is shown.",
+                             ["Remove `audience` from the node and give it plain `user_label` / `user_explain` text, "
+                              "or mark the whole flow audience = \"dev\"."])
+            ctx.text(nw + (" user_label" if sn.get("user_label") else " label"), sn.get("user_label") or n["label"])
+            explain_src = sn.get("user_explain") or n["explain"]
+            explain = ctx.text(nw + (" user_explain" if sn.get("user_explain") else " explain"), explain_src)
+            nodes.append({"id": n["id"], "kind": n["kind"], "x": n["x"], "y": n["y"], "w": n["w"], "h": n["h"],
+                          "label": n["user_label"], "lines": n["user_lines"], "explain": explain,
+                          "no_plain": bool(explain_src) and not explain, "settings": list(n["settings"]), "stale": n["stale"]})
+        sedges = {(e.get("from"), e.get("to")): e for e in sf.get("edge", [])}
+        edges = []
+        for e in f["edges"]:
+            se = sedges.get((e["from"], e["to"]), {})
+            edges.append({"from": e["from"], "to": e["to"], "points": e["points"], "lx": e["lx"], "ly": e["ly"], "anchor": e["anchor"],
+                          "label": ctx.text(f"{where} edge {e['from']} -> {e['to']} label", se.get("user_label") or e["label"])})
+        sscen = {sc.get("id"): sc for sc in sf.get("scenario", [])}
+        scenarios = [{"id": sc["id"], "path": list(sc["path"]),
+                      "label": ctx.text(f"{where} scenario \"{sc['id']}\" label", sscen.get(sc["id"], {}).get("user_label") or sc["label"],
+                                        "Path " + str(i + 1))}
+                     for i, sc in enumerate(f["scenarios"])]
+        out.append({"id": f["id"], "width": f["width"], "height": f["height"],
+                    "title": ctx.text(where + " title", sf.get("user_title") or f["title"], "Flow " + str(len(out) + 1)),
+                    "intro": ctx.text(where + (" user_intro" if sf.get("user_intro") else " intro"), sf.get("user_intro") or f["intro"]),
+                    "nodes": nodes, "edges": edges, "scenarios": scenarios})
+    return out
+
+
 def build(ctx, model, spec, tab_ids):
     """model is the developer model render.py built; returns model["user"]."""
     skip = skip_user(ctx, model["skip"], spec)
@@ -229,4 +284,5 @@ def build(ctx, model, spec, tab_ids):
         "overview": overview_user(ctx, spec, model["meta"]["ref"]),
         "skip": skip,
         "settings": settings_user(model["settings"], model["sections"], skip["steps"], spec),
+        "flows": flows_user(ctx, model["flows"], spec),
     }

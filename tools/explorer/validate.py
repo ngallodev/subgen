@@ -21,7 +21,7 @@ NORMALIZATION_RULES = (
 
 @dataclass
 class Finding:
-    category: str  # code-link | skip-rules | settings | readme | stale-page
+    category: str  # code-link | skip-rules | settings | readme | flows
     name: str  # short kind within the category
     severity: str  # error | warning | info
     title: str
@@ -281,6 +281,9 @@ def validate(data, spec, root, readme_path=None):
     findings.extend(validate_skip_rules(data, spec))
     findings.extend(validate_page_config(spec))
     findings.extend(validate_readme_link(spec, "\n".join(readme_lines)))
+    from . import flows  # imported here: flows builds on Finding
+    names = {s["name"] for s in data["settings"]}
+    findings.extend(flows.resolve(spec, data["_subgen_source"], names)[1])
     from . import render  # imported here: render builds on Finding through audience
     findings.extend(render.user_findings(data, spec))
     mark_needs_review(findings)

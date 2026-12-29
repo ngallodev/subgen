@@ -14,8 +14,8 @@ published_url = "https://mcclouds.github.io/subgen/"
 # setting it names must exist. Text written here is shown only in end user mode.
 # - Items: `audience = "dev"` hides a skip check, gate, whole flow or FAQ entry in end user mode (default "both").
 #   Flow nodes are never hidden one by one (the grid would have holes): a flow whose steps cannot all be described
-#   plainly is developer-only. `user_title`, `user_explain` (and `user_label`, `user_intro` on flows) replace the
-#   developer wording there; without them the developer text is used when it passes the check. `fix` says how a
+#   plainly is developer-only. `user_title`, `user_explain` (and on flows `user_intro`, and `user_label` on nodes,
+#   edges and scenarios) replace the developer wording there; without them the developer text is used when it passes the check. `fix` says how a
 #   user changes the outcome of a skip step.
 # - allowed_terms: tokens that look like code but are things a user types (a host setting, a file name). One reason each.
 [user]
@@ -165,3 +165,1542 @@ explain = "A job can wait hours in the queue, so before transcribing, the worker
 
 user_title = "Look again for a subtitle before starting"
 fix = "As for check 4: remove the subtitle that appeared if it is wrong, or turn off SKIP_IF_TARGET_SUBTITLES_EXIST."
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Flow diagrams. Each node is tied to code: `symbol` is a function (or Class.method) in subgen.py and `match` is a short
+# fragment that occurs exactly once in that symbol's source (whitespace is ignored). The build takes the line from the
+# match and links to it; line numbers are never written here. An edge with calls = true says the symbol of `from` calls
+# the symbol of `to`. A scenario lists node ids that follow edges. col and row place a node on the grid; the build
+# computes the boxes and the orthogonal edge routes. kind: event, decision, action, stop (the file stops here), queue.
+# If code changes so that a symbol, match or call is gone, the build reports it with the options for fixing it and the
+# page marks that node "may be out of date".
+
+[[flow]]
+id = "startup"
+title = "Startup and scan"
+intro = "Restoring saved jobs always happens; the folder scan depends on TRANSCRIBE_FOLDERS and SKIP_STARTUP_SCAN. A POST to /batch enters at the root check."
+user_intro = "Jobs saved before the last shutdown are always picked up again; whether your folders are scanned depends on TRANSCRIBE_FOLDERS and SKIP_STARTUP_SCAN. A folder scan requested through /batch starts at the folder check."
+
+[[flow.node]]
+id = "lifespan"
+col = 1
+row = 0
+kind = "event"
+label = "App starts (lifespan)"
+symbol = "lifespan"
+match = "threading.Thread(target=_startup_jobs, daemon=True).start()"
+explain = "The FastAPI lifespan hook starts the startup work on a daemon thread, together with the Whisper server preload, so the web server is up while files are being scanned."
+user_label = "Subgen starts"
+user_explain = "The startup work runs in the background, so the web interface is available while files are scanned."
+
+[[flow.node]]
+id = "monitor_q"
+col = 1
+row = 1
+kind = "decision"
+label = "MONITOR on and folders set?"
+symbol = "_startup_jobs"
+match = "if monitor and transcribe_folders:"
+settings = ["MONITOR", "TRANSCRIBE_FOLDERS"]
+explain = "The watcher only starts when monitoring is on and there are folders to watch."
+
+[[flow.node]]
+id = "start_watch"
+col = 2
+row = 1
+kind = "action"
+label = "Start the watcher on its own thread"
+symbol = "_startup_jobs"
+match = 'name="watcher-start").start()'
+explain = "The watcher starts first, on its own thread, because watchdog's first snapshot of a large share can take minutes. It overlaps the restore and the scan; a file reported by both is dropped by the queue's duplicate check."
+user_explain = "The watcher starts first, because reading a large share for the first time can take minutes. It runs alongside the restore and the scan; a file found by both is only queued once."
+
+[[flow.node]]
+id = "restore"
+col = 1
+row = 2
+kind = "action"
+label = "restore_queue: re-admit saved jobs"
+symbol = "restore_queue"
+match = "saved = task_queue.take_saved()"
+settings = ["QUEUE_FILE"]
+explain = "Jobs saved before the last shutdown go through normal admission again, so a file that got a subtitle in the meantime, or no longer exists, is left alone. This runs whether or not folders are scanned."
+user_label = "Pick up jobs saved before the last shutdown"
+
+[[flow.node]]
+id = "folders_q"
+col = 1
+row = 3
+kind = "decision"
+label = "TRANSCRIBE_FOLDERS set?"
+symbol = "_startup_jobs"
+match = "if transcribe_folders:"
+settings = ["TRANSCRIBE_FOLDERS"]
+explain = "With no folders configured there is nothing to scan at startup."
+
+[[flow.node]]
+id = "no_roots"
+col = 2
+row = 3
+kind = "stop"
+label = "No folders: no startup scan"
+symbol = "_startup_jobs"
+match = "if transcribe_folders:"
+explain = "Nothing is scanned. Restore has already run, and a /batch request can still scan a folder."
+
+[[flow.node]]
+id = "skip_q"
+col = 1
+row = 4
+kind = "decision"
+label = "SKIP_STARTUP_SCAN set?"
+symbol = "_startup_jobs"
+match = "if skip_startup_scan:"
+settings = ["SKIP_STARTUP_SCAN"]
+explain = "Set this to start without walking existing files. Restore and the watcher still run."
+
+[[flow.node]]
+id = "no_scan"
+col = 2
+row = 4
+kind = "stop"
+label = "Startup scan skipped"
+symbol = "_startup_jobs"
+match = "SKIP_STARTUP_SCAN is enabled"
+settings = ["SKIP_STARTUP_SCAN"]
+explain = "The existing files are not walked. Only the watcher (for new arrivals) and the restored jobs remain."
+
+[[flow.node]]
+id = "root_exists"
+col = 1
+row = 5
+kind = "decision"
+label = "Does the root exist?"
+symbol = "_transcribe_existing"
+match = "if not os.path.exists(path):"
+explain = "Each configured root, split on |, is checked inside the container. A scan from POST /batch enters here too."
+user_label = "Does the folder exist?"
+user_explain = "Each folder in TRANSCRIBE_FOLDERS (separated by |) must exist inside the container. A scan requested through /batch starts here too."
+
+[[flow.node]]
+id = "root_err"
+col = 2
+row = 5
+kind = "stop"
+label = "Count an error, go on to the next root"
+symbol = "_transcribe_existing"
+match = "does not exist inside the container"
+explain = "A missing root adds to the error count and logs a hint about volume mappings. The other roots are still scanned."
+user_label = "Log an error, go on to the next folder"
+user_explain = "A missing folder is logged with a hint to check your volume mappings. The other folders are still scanned."
+
+[[flow.node]]
+id = "file_or_dir"
+col = 1
+row = 6
+kind = "decision"
+label = "Is the path a single file?"
+symbol = "_transcribe_existing"
+match = "if os.path.isfile(path):"
+explain = "A path that is a file is handled without walking its folder."
+
+[[flow.node]]
+id = "single"
+col = 2
+row = 6
+kind = "action"
+label = "has_audio, then admission"
+symbol = "_transcribe_existing"
+match = "if has_audio(path):"
+explain = "A single file is checked for audio and offered to admission directly."
+user_label = "Check it has audio, then offer it to the queue"
+
+[[flow.node]]
+id = "walk"
+col = 1
+row = 7
+kind = "action"
+label = "Walk the tree, prune .subgen_skip folders"
+symbol = "_walk_unskipped"
+match = "dirs.clear()"
+explain = "os.walk goes through the folder. A folder that contains .subgen_skip is not visited, and clearing its child list prunes its whole subtree."
+user_label = "Go through every folder, skipping folders with .subgen_skip"
+user_explain = "Subgen goes through the folder and everything below it. A folder that contains a file named .subgen_skip is not entered, and neither is anything below it."
+
+[[flow.node]]
+id = "prefetch_q"
+col = 1
+row = 8
+kind = "decision"
+label = "More than one probe worker?"
+symbol = "_walk_with_prefetch"
+match = "if workers <= 1:"
+settings = ["PROBE_WORKERS"]
+explain = "With one worker or none, folders are read one at a time with no read-ahead."
+user_label = "PROBE_WORKERS above 1?"
+user_explain = "With one worker or none, files are read one at a time with no read-ahead."
+
+[[flow.node]]
+id = "prefetch"
+col = 2
+row = 8
+kind = "action"
+label = "Probe files ahead into the cache"
+symbol = "_walk_with_prefetch"
+match = "pool.submit(probe_cache.get_facts"
+settings = ["PROBE_WORKERS"]
+explain = "A few daemon threads run ffprobe on the files of the folders ahead, so the probe cache is warm when the admission loop reaches them. It only warms the cache and decides nothing. A failed speculative probe is retried by the real lookup."
+user_label = "Read files ahead of time"
+user_explain = "A few background workers read the media details (audio and subtitle tracks) of the files coming up next, so checking each file is faster. It makes checking faster and does not decide whether a file is skipped."
+
+[[flow.node]]
+id = "admit"
+col = 1
+row = 9
+kind = "action"
+label = "gen_subtitles_queue for each file"
+symbol = "_transcribe_existing"
+match = "if gen_subtitles_queue(path_mapping(file_path), transcribe_or_translate, forceLanguage):"
+explain = "Every file found is counted, then offered to shared admission (see the Admission flow). The queued count only goes up when admission returns true."
+user_label = "Check each file and queue it if needed"
+user_explain = "Every file found is counted and goes through the same checks as files from any other source (see the Admission flow). The count of queued files goes up only when a file is queued."
+
+[[flow.edge]]
+from = "lifespan"
+to = "monitor_q"
+
+[[flow.edge]]
+from = "monitor_q"
+to = "start_watch"
+label = "yes"
+
+[[flow.edge]]
+from = "monitor_q"
+to = "restore"
+label = "no"
+calls = true
+
+[[flow.edge]]
+from = "start_watch"
+to = "restore"
+calls = true
+
+[[flow.edge]]
+from = "restore"
+to = "folders_q"
+
+[[flow.edge]]
+from = "folders_q"
+to = "no_roots"
+label = "no"
+
+[[flow.edge]]
+from = "folders_q"
+to = "skip_q"
+label = "yes"
+
+[[flow.edge]]
+from = "skip_q"
+to = "no_scan"
+label = "yes"
+
+[[flow.edge]]
+from = "skip_q"
+to = "root_exists"
+label = "no"
+
+[[flow.edge]]
+from = "root_exists"
+to = "root_err"
+label = "no"
+
+[[flow.edge]]
+from = "root_exists"
+to = "file_or_dir"
+label = "yes"
+
+[[flow.edge]]
+from = "file_or_dir"
+to = "single"
+label = "yes"
+
+[[flow.edge]]
+from = "file_or_dir"
+to = "walk"
+label = "no, a folder"
+
+[[flow.edge]]
+from = "walk"
+to = "prefetch_q"
+
+[[flow.edge]]
+from = "prefetch_q"
+to = "prefetch"
+label = "yes"
+
+[[flow.edge]]
+from = "prefetch_q"
+to = "admit"
+label = "no"
+
+[[flow.edge]]
+from = "prefetch"
+to = "admit"
+
+[[flow.scenario]]
+id = "normal"
+label = "Normal startup with a scan"
+path = ["lifespan", "monitor_q", "start_watch", "restore", "folders_q", "skip_q", "root_exists", "file_or_dir", "walk", "prefetch_q", "prefetch", "admit"]
+
+[[flow.scenario]]
+id = "skip-scan"
+label = "SKIP_STARTUP_SCAN is set"
+path = ["lifespan", "monitor_q", "restore", "folders_q", "skip_q", "no_scan"]
+
+[[flow.scenario]]
+id = "missing-root"
+label = "A root folder is missing"
+user_label = "A configured folder is missing"
+path = ["lifespan", "monitor_q", "restore", "folders_q", "skip_q", "root_exists", "root_err"]
+
+[[flow.scenario]]
+id = "single-file"
+label = "A single file is configured"
+path = ["lifespan", "monitor_q", "restore", "folders_q", "skip_q", "root_exists", "file_or_dir", "single"]
+
+# ---------------------------------------------------------------------------------------------------------------------
+
+[[flow]]
+id = "watcher"
+title = "Watcher: detect, settle, admit"
+intro = "Filesystem events and folder polling meet at the same handler; a file is only checked once its size and modification time have stopped changing."
+user_title = "Watcher: new and changed files"
+user_intro = "Whether Subgen is told about changes by the system or checks the folders regularly, a file is only looked at once it has stopped changing."
+
+[[flow.node]]
+id = "root_q"
+col = 1
+row = 0
+kind = "decision"
+label = "Is the watched root a folder?"
+symbol = "_watch_folders"
+match = "if not os.path.isdir(path):"
+explain = "Each configured root is checked before anything is scheduled."
+user_label = "Is the watched path a folder?"
+user_explain = "Each folder in TRANSCRIBE_FOLDERS is checked first."
+
+[[flow.node]]
+id = "root_skip"
+col = 2
+row = 0
+kind = "stop"
+label = "Ignore this root"
+symbol = "_watch_folders"
+match = "if not os.path.isdir(path):"
+explain = "A root that is not a folder is not watched. The roots after it are still handled."
+user_label = "Ignore this path"
+user_explain = "A path that is not a folder is not watched. The other folders are still watched."
+
+[[flow.node]]
+id = "backend"
+col = 1
+row = 1
+kind = "action"
+label = "Choose events or polling"
+symbol = "_watch_folders"
+match = "use_events, reason, folders = _watch_backend(path, mode, mounts)"
+settings = ["WATCH_MODE"]
+explain = "WATCH_MODE=auto picks filesystem events for local disks and polling for network mounts, symlinked folders and trees too big for the inotify watch limit. events or poll force the choice."
+user_explain = "With WATCH_MODE=auto, Subgen is notified by the system about changes on local disks, and checks folders regularly on network shares, symbolic links and folders too large for the system's watch limit. Set WATCH_MODE to events or poll to choose yourself."
+user_label = "Choose how to watch"
+
+[[flow.node]]
+id = "events_q"
+col = 1
+row = 2
+kind = "decision"
+label = "Use filesystem events?"
+symbol = "_watch_folders"
+match = "if use_events:"
+settings = ["WATCH_MODE"]
+explain = "The decision made by the backend check."
+user_label = "Use system notifications?"
+user_explain = "Yes for local disks when WATCH_MODE is auto, and always when it is events."
+
+[[flow.node]]
+id = "events"
+col = 0
+row = 3
+kind = "action"
+label = "Watch with filesystem events"
+symbol = "_watch_folders"
+match = "if not _schedule_watch(path, True):"
+explain = "An inotify-style watch on the whole tree. Reads and closes are filtered out; only creates, modifies, moves and deletes matter."
+user_label = "Watch with system notifications"
+user_explain = "The system tells Subgen when a file in the folder is created, changed, moved or deleted."
+
+[[flow.node]]
+id = "fallback"
+col = 1
+row = 3
+kind = "action"
+label = "Cannot watch with events: fall back to polling"
+symbol = "_watch_folders"
+match = "Falling back to polling."
+explain = "If scheduling the events watch fails (for example the inotify limit is reached) a warning names the limit to raise and the root is polled instead."
+user_label = "Notifications not available: check folders regularly"
+user_explain = "If notifications cannot be set up (for example the system's watch limit is reached), a warning names the limit to raise and the folder is checked regularly instead."
+
+[[flow.node]]
+id = "polling"
+col = 2
+row = 3
+kind = "action"
+label = "Watch by polling folders"
+symbol = "_watch_folders"
+match = "if not _schedule_watch(path, False):"
+explain = "Folder scanners list each watched folder at a bounded rate and report changes through the same handler as events."
+user_label = "Check folders regularly"
+user_explain = "Subgen lists each watched folder at a steady pace and notices new and changed files the same way."
+
+[[flow.node]]
+id = "event"
+col = 1
+row = 4
+kind = "event"
+label = "A file is created, changed or moved"
+symbol = "NewFileHandler.handle_event"
+match = "state = _file_state(file_path)"
+explain = "Created and modified files record their size and modification time. A move forgets the old path and records the new one; a delete forgets the path."
+user_explain = "For a new or changed file Subgen notes its size and when it last changed. A moved file is followed to its new name; a deleted file is forgotten."
+
+[[flow.node]]
+id = "wanted_q"
+col = 1
+row = 5
+kind = "decision"
+label = "Folder or not a media file?"
+symbol = "NewFileHandler.handle_event"
+match = "if event.is_directory or not (has_video_extension(file_path) or has_audio_extension(file_path)):"
+explain = "Only files with a known video or audio extension are recorded."
+
+[[flow.node]]
+id = "ignored"
+col = 2
+row = 5
+kind = "stop"
+label = "Ignore the event"
+symbol = "NewFileHandler.handle_event"
+match = "if event.is_directory or not (has_video_extension(file_path) or has_audio_extension(file_path)):"
+explain = "Folders and other file types never reach admission."
+
+[[flow.node]]
+id = "record"
+col = 1
+row = 6
+kind = "action"
+label = "Record size, mtime and time"
+symbol = "NewFileHandler.handle_event"
+match = "_settling[file_path] = _Settling(now, state, now, 0)"
+explain = "The settle table keeps one record per path: the state at the last event, when the first event came and how many times the state changed since."
+user_label = "Note the size and the last change"
+user_explain = "Subgen keeps one note per file: its size and last change time, when it was first seen and how often it has changed since."
+
+[[flow.node]]
+id = "gone_q"
+col = 1
+row = 7
+kind = "decision"
+label = "Is the file gone?"
+symbol = "_settle_files"
+match = "if state is None:"
+explain = "The settle worker looks at every waiting file's size and mtime each tick, not only when its window ends, because polling can miss a file that keeps growing."
+user_explain = "Subgen looks at every waiting file regularly during its wait, so a file that keeps growing is noticed even when folders are checked rather than watched."
+
+[[flow.node]]
+id = "drop"
+col = 2
+row = 7
+kind = "stop"
+label = "Forget the file"
+symbol = "_settle_files"
+match = "_settling.pop(file_path, None)"
+explain = "A file that vanished while waiting is dropped from the table."
+user_explain = "A file that disappeared while waiting is forgotten."
+
+[[flow.node]]
+id = "changed_q"
+col = 1
+row = 8
+kind = "decision"
+label = "Did size or mtime change?"
+symbol = "_settle_files"
+match = "if state != state_at_event:"
+explain = "A download that is created at full size and filled in place never changes size, but every write moves the modification time, so both are compared."
+user_label = "Did the size or last change time change?"
+user_explain = "A download that is created at full size and filled in place never changes size, but every write updates the last change time, so both are compared."
+
+[[flow.node]]
+id = "reset"
+col = 2
+row = 8
+kind = "action"
+label = "Restart the quiet window"
+symbol = "_settle_files"
+match = "_settling[file_path] = _Settling(time.monotonic(), state, first_seen, changes + 1)"
+settings = ["WATCH_SETTLE_SECONDS"]
+explain = "The window starts again from the change, not from the first event. The file is looked at again on the next tick."
+user_label = "Start the wait again"
+user_explain = "The wait starts again from this change. The file is looked at again shortly."
+
+[[flow.node]]
+id = "quiet_q"
+col = 1
+row = 9
+kind = "decision"
+label = "Quiet for the whole window?"
+symbol = "_settle_files"
+match = "if now - last_event < WATCH_SETTLE_SECONDS:"
+settings = ["WATCH_SETTLE_SECONDS"]
+explain = "The file must stay unchanged for WATCH_SETTLE_SECONDS (15 seconds by default)."
+user_label = "Unchanged for the whole wait?"
+
+[[flow.node]]
+id = "wait"
+col = 2
+row = 9
+kind = "action"
+label = "Keep waiting"
+symbol = "_settle_files"
+match = "if now - last_event < WATCH_SETTLE_SECONDS:"
+settings = ["WATCH_SETTLE_SECONDS"]
+explain = "The record stays in the table and is checked again on the next tick."
+user_explain = "The file is looked at again shortly."
+
+[[flow.node]]
+id = "handoff"
+col = 1
+row = 10
+kind = "action"
+label = "Hand the settled file to an admit thread"
+symbol = "_settle_files"
+match = "jobs.put((file_path, record))"
+settings = ["PROBE_WORKERS"]
+explain = "Admit threads do the slow probe, so one slow share does not stall the settle loop. There are PROBE_WORKERS of them (at least one)."
+user_label = "Pass the file on to be checked"
+user_explain = "Reading the file's media details is the slow step, so it runs separately and one slow share does not hold up the others. PROBE_WORKERS sets how many files are read at once (at least one)."
+
+[[flow.node]]
+id = "newer_q"
+col = 1
+row = 11
+kind = "decision"
+label = "A newer event arrived?"
+symbol = "_admit_settled"
+match = "if file_path in _settling:"
+explain = "The job may have waited for a free admit thread while the file was touched again."
+user_label = "Did the file change again meanwhile?"
+user_explain = "The file may have changed again while it waited its turn to be checked."
+
+[[flow.node]]
+id = "newer"
+col = 2
+row = 11
+kind = "stop"
+label = "Newer event wins: it settles again"
+symbol = "_admit_settled"
+match = "if file_path in _settling:"
+explain = "The older candidate returns; the newer record owns the next settle cycle, so stale file contents are never admitted."
+user_label = "The newer change wins: wait again"
+user_explain = "The older note is dropped and the file waits again from the newer change, so the file is checked as it is after its latest change."
+
+[[flow.node]]
+id = "state_q"
+col = 1
+row = 12
+kind = "decision"
+label = "Changed while waiting for a thread?"
+symbol = "_admit_settled"
+match = "if state != record.state:"
+explain = "The file is looked at once more right before admission."
+user_label = "Changed while waiting its turn?"
+user_explain = "The file is looked at once more right before it is checked."
+
+[[flow.node]]
+id = "state_again"
+col = 2
+row = 12
+kind = "action"
+label = "Settle again"
+symbol = "_admit_settled"
+match = "record.changes + 1)"
+settings = ["WATCH_SETTLE_SECONDS"]
+explain = "A new record starts a fresh quiet window."
+user_label = "Wait again"
+user_explain = "A new wait starts."
+
+[[flow.node]]
+id = "locked_q"
+col = 1
+row = 13
+kind = "decision"
+label = "Still locked by the writer?"
+symbol = "_admit_settled"
+match = "if _still_being_written(file_path):"
+explain = "A Windows copy to a Samba share sets the full size first and keeps the file locked until it is done. The CIFS client reports that as EBUSY."
+user_label = "Still being copied?"
+user_explain = "A Windows copy to a Samba share sets the full size first and keeps the file locked until the copy is done. Subgen waits until the copy has finished."
+
+[[flow.node]]
+id = "locked"
+col = 2
+row = 13
+kind = "action"
+label = "Wait another window"
+symbol = "_admit_settled"
+match = "_settling[file_path] = record._replace(last_event=time.monotonic())"
+settings = ["WATCH_SETTLE_SECONDS"]
+explain = "The record goes back into the table with a fresh last-event time."
+user_label = "Wait another round"
+user_explain = "The file waits again from now."
+
+[[flow.node]]
+id = "create"
+col = 1
+row = 14
+kind = "action"
+label = "NewFileHandler.create_subtitle"
+symbol = "_admit_settled"
+match = "NewFileHandler().create_subtitle(file_path)"
+explain = "The settled file is handed to the handler that applies the skip-marker check and path mapping."
+user_label = "Hand the file over for checking"
+user_explain = "The file that stopped changing goes on to the .subgen_skip check and path mapping."
+
+[[flow.node]]
+id = "marker_q"
+col = 1
+row = 15
+kind = "decision"
+label = "Is a .subgen_skip marker above it?"
+symbol = "NewFileHandler.create_subtitle"
+match = "if _is_in_skipped_dir(file_path):"
+explain = "Any folder above the file that contains .subgen_skip excludes it."
+
+[[flow.node]]
+id = "marker"
+col = 2
+row = 15
+kind = "stop"
+label = "Skip: marker present"
+symbol = "NewFileHandler.create_subtitle"
+match = "Skipping (skip marker present)"
+explain = "Logged and ignored."
+
+[[flow.node]]
+id = "to_queue"
+col = 1
+row = 16
+kind = "action"
+label = "gen_subtitles_queue (shared admission)"
+symbol = "NewFileHandler.create_subtitle"
+match = "if gen_subtitles_queue(mapped_path, transcribe_or_translate):"
+explain = "After path mapping the file enters the same admission function as scans and webhooks (see the Admission flow)."
+user_label = "Check the file and queue it if needed"
+user_explain = "After path mapping the file goes through the same checks as files from scans and media server webhooks (see the Admission flow)."
+
+[[flow.edge]]
+from = "root_q"
+to = "root_skip"
+label = "no"
+
+[[flow.edge]]
+from = "root_q"
+to = "backend"
+label = "yes"
+
+[[flow.edge]]
+from = "backend"
+to = "events_q"
+calls = false
+
+[[flow.edge]]
+from = "events_q"
+to = "events"
+label = "yes"
+
+[[flow.edge]]
+from = "events_q"
+to = "polling"
+label = "no"
+
+[[flow.edge]]
+from = "events"
+to = "fallback"
+label = "fails"
+
+[[flow.edge]]
+from = "fallback"
+to = "polling"
+
+[[flow.edge]]
+from = "events"
+to = "event"
+
+[[flow.edge]]
+from = "polling"
+to = "event"
+
+[[flow.edge]]
+from = "event"
+to = "wanted_q"
+
+[[flow.edge]]
+from = "wanted_q"
+to = "ignored"
+label = "yes"
+
+[[flow.edge]]
+from = "wanted_q"
+to = "record"
+label = "no"
+
+[[flow.edge]]
+from = "record"
+to = "gone_q"
+label = "each tick"
+user_label = "regularly"
+
+[[flow.edge]]
+from = "gone_q"
+to = "drop"
+label = "yes"
+
+[[flow.edge]]
+from = "gone_q"
+to = "changed_q"
+label = "no"
+
+[[flow.edge]]
+from = "changed_q"
+to = "reset"
+label = "yes"
+
+[[flow.edge]]
+from = "changed_q"
+to = "quiet_q"
+label = "no"
+
+[[flow.edge]]
+from = "quiet_q"
+to = "wait"
+label = "no"
+
+[[flow.edge]]
+from = "quiet_q"
+to = "handoff"
+label = "yes"
+
+[[flow.edge]]
+from = "handoff"
+to = "newer_q"
+
+[[flow.edge]]
+from = "newer_q"
+to = "newer"
+label = "yes"
+
+[[flow.edge]]
+from = "newer_q"
+to = "state_q"
+label = "no"
+
+[[flow.edge]]
+from = "state_q"
+to = "state_again"
+label = "yes"
+
+[[flow.edge]]
+from = "state_q"
+to = "locked_q"
+label = "no"
+
+[[flow.edge]]
+from = "locked_q"
+to = "locked"
+label = "yes"
+
+[[flow.edge]]
+from = "locked_q"
+to = "create"
+label = "no"
+
+[[flow.edge]]
+from = "create"
+to = "marker_q"
+calls = true
+
+[[flow.edge]]
+from = "marker_q"
+to = "marker"
+label = "yes"
+
+[[flow.edge]]
+from = "marker_q"
+to = "to_queue"
+label = "no"
+
+[[flow.scenario]]
+id = "stable"
+label = "A file arrives and stays unchanged"
+path = ["root_q", "backend", "events_q", "events", "event", "wanted_q", "record", "gone_q", "changed_q", "quiet_q", "handoff", "newer_q", "state_q", "locked_q", "create", "marker_q", "to_queue"]
+
+[[flow.scenario]]
+id = "growing"
+label = "The file is still being written"
+path = ["root_q", "backend", "events_q", "polling", "event", "wanted_q", "record", "gone_q", "changed_q", "reset"]
+
+[[flow.scenario]]
+id = "locked"
+label = "A copy keeps the file locked"
+path = ["event", "wanted_q", "record", "gone_q", "changed_q", "quiet_q", "handoff", "newer_q", "state_q", "locked_q", "locked"]
+
+[[flow.scenario]]
+id = "fallback"
+label = "Events cannot be used"
+user_label = "System notifications cannot be used"
+path = ["root_q", "backend", "events_q", "events", "fallback", "polling", "event"]
+
+[[flow.scenario]]
+id = "ignored"
+label = "A folder or a non-media file"
+path = ["event", "wanted_q", "ignored"]
+
+# ---------------------------------------------------------------------------------------------------------------------
+
+[[flow]]
+id = "admission"
+title = "Admission, queue and worker"
+intro = "Every producer (startup scan, /batch, watcher, restore, webhooks) ends in gen_subtitles_queue. A path is queued only if it passes the gates and no skip check fires. Upload ASR jobs use the queue too but not local-file admission."
+user_intro = "Files reach Subgen through the startup scan, /batch, the watcher, restored jobs and media server webhooks, and all of them go through the same checks. A file is queued only if it passes them and no skip rule matches. Audio sent to the speech-to-text endpoint is queued without these checks."
+
+[[flow.node]]
+id = "dedupe_q"
+col = 1
+row = 0
+kind = "decision"
+label = "Already queued or running?"
+symbol = "gen_subtitles_queue"
+match = "if task_queue.is_active(file_path, joining=True):"
+explain = "A fast early filter. put() repeats the check under the queue lock, so only one producer wins a race."
+user_explain = "A file that is already queued or being processed is not queued again."
+
+[[flow.node]]
+id = "dup"
+col = 2
+row = 0
+kind = "stop"
+label = "Ignored: joins the existing job"
+symbol = "gen_subtitles_queue"
+match = "is already queued or processing."
+explain = "Counted as a join. The path is not queued twice."
+user_explain = "The existing job will write the subtitle; the file is not queued twice."
+
+[[flow.node]]
+id = "audio_q"
+col = 1
+row = 1
+kind = "decision"
+label = "Has an audio stream?"
+symbol = "gen_subtitles_queue"
+match = "if not has_audio(file_path):"
+explain = "The path must be a media file with a known extension and an audio stream with a usable codec."
+
+[[flow.node]]
+id = "no_audio"
+col = 2
+row = 1
+kind = "stop"
+label = "Rejected: no audio"
+symbol = "gen_subtitles_queue"
+match = "doesn't have any audio to transcribe!"
+explain = "Folders, other file types and files without audio stop here."
+
+[[flow.node]]
+id = "lang"
+col = 1
+row = 2
+kind = "action"
+label = "Choose the transcribe language"
+symbol = "gen_subtitles_queue"
+match = "force_language = choose_transcribe_language(file_path, force_language, audio_tracks=audio_tracks)"
+settings = ["FORCE_DETECTED_LANGUAGE_TO", "PREFERRED_AUDIO_LANGUAGES"]
+explain = "A language forced by the request, then FORCE_DETECTED_LANGUAGE_TO, then the first preferred language that has a track, then the default audio track. If none applies the language is unknown."
+
+[[flow.node]]
+id = "skip_q"
+col = 1
+row = 3
+kind = "decision"
+label = "Does a skip rule match?"
+symbol = "gen_subtitles_queue"
+match = "if should_skip_file(file_path, force_language, audio_langs=audio_langs):"
+explain = "The skip checks run in order; the first that fires skips the file. See the Skip rules tab for each check."
+
+[[flow.node]]
+id = "skipped"
+col = 2
+row = 3
+kind = "stop"
+label = "Skipped by policy"
+symbol = "gen_subtitles_queue"
+match = "if should_skip_file(file_path, force_language, audio_langs=audio_langs):"
+explain = "An existing subtitle, an excluded language or a marker covers this file. Nothing is queued."
+
+[[flow.node]]
+id = "detect_q"
+col = 1
+row = 4
+kind = "decision"
+label = "Language unknown and detection on?"
+symbol = "gen_subtitles_queue"
+match = "if not force_language and should_whisper_detect_audio_language:"
+settings = ["SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE"]
+explain = "With SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE on and no language known, a detection job is queued first."
+
+[[flow.node]]
+id = "detect_task"
+col = 2
+row = 5
+kind = "queue"
+label = "Queue a language detection job"
+symbol = "gen_subtitles_queue"
+match = "detect_task = {'path': file_path, 'type': \"detect_language\"}"
+settings = ["SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE"]
+explain = "Detection jobs have priority 0, the highest."
+user_explain = "Language detection jobs go ahead of transcription jobs."
+
+[[flow.node]]
+id = "file_task"
+col = 1
+row = 5
+kind = "queue"
+label = "Queue the transcription job"
+symbol = "gen_subtitles_queue"
+match = "'transcribe_or_translate': transcription_type,"
+explain = "The job carries the path, the mode, the language and the audio tracks already probed."
+user_explain = "The job remembers the file, whether to transcribe or translate, the language and the audio tracks already read."
+
+[[flow.node]]
+id = "put_q"
+col = 1
+row = 6
+kind = "decision"
+label = "put: is the path new to the queue?"
+symbol = "DeduplicatedQueue.put"
+match = "if task_id not in self._queued and task_id not in self._processing:"
+explain = "The authoritative duplicate check, made while holding the queue lock."
+user_label = "Still not queued by another source?"
+user_explain = "A final duplicate check, in case another source queued the same file a moment earlier."
+
+[[flow.node]]
+id = "joined"
+col = 2
+row = 6
+kind = "stop"
+label = "Joined the existing job: returns false"
+symbol = "DeduplicatedQueue.put"
+match = 'self._counts["joined"] += 1'
+explain = "Another producer already owns this path."
+user_label = "Joins the existing job"
+user_explain = "Another source already queued this file."
+
+[[flow.node]]
+id = "priority"
+col = 1
+row = 7
+kind = "action"
+label = "Priority: detect 0, ASR 1, file 2"
+symbol = "DeduplicatedQueue.put"
+match = 'priority = 0 if task_type == "detect_language" else (1 if task_type == "asr" else 2)'
+settings = ["MERMEOW_MODE"]
+explain = "Lower numbers run first. In MERMEOW_MODE=playback, a playback job is promoted to priority 0."
+user_label = "Order: detection, uploads, then files"
+user_explain = "Language detection runs first, then uploaded audio, then files. With MERMEOW_MODE=playback, a playback job moves to the front."
+
+[[flow.node]]
+id = "persist_q"
+col = 1
+row = 8
+kind = "decision"
+label = "A resumable file job?"
+symbol = "_persist_record"
+match = 'if "audio_content" in item or item.get("type", "transcribe") not in _PERSIST_TYPES:'
+settings = ["QUEUE_FILE"]
+explain = "Only file-based jobs are saved. Uploads carry their audio in memory and cannot be resumed."
+user_label = "A file job that can resume?"
+user_explain = "Only jobs for files are saved. Uploaded audio is held in memory and cannot be resumed after a restart."
+
+[[flow.node]]
+id = "no_save"
+col = 2
+row = 9
+kind = "stop"
+label = "Not saved"
+symbol = "_persist_record"
+match = "return None"
+explain = "Upload jobs are not written to the queue file."
+
+[[flow.node]]
+id = "save"
+col = 1
+row = 9
+kind = "queue"
+label = "Save to QUEUE_FILE"
+symbol = "DeduplicatedQueue.put"
+match = "self._persisted[task_id] = rec"
+settings = ["QUEUE_FILE"]
+explain = "The record goes into the saved set and a save is scheduled (see the Storage flow)."
+user_explain = "The job is written to the queue file so it survives a restart."
+
+[[flow.node]]
+id = "worker"
+col = 1
+row = 10
+kind = "action"
+label = "A worker takes the job"
+symbol = "transcription_worker"
+match = "task = task_queue.get(block=True, timeout=1)"
+settings = ["CONCURRENT_TRANSCRIPTIONS"]
+explain = "CONCURRENT_TRANSCRIPTIONS workers take jobs in priority order. get() moves the path from queued to processing."
+user_explain = "Up to CONCURRENT_TRANSCRIPTIONS jobs run at once, taken in order."
+
+[[flow.node]]
+id = "type_q"
+col = 1
+row = 11
+kind = "decision"
+label = "Detection job?"
+symbol = "transcription_worker"
+match = 'if task_type == "detect_language":'
+explain = "Detection, ASR uploads and file transcription take different branches."
+user_explain = "Language detection, uploaded audio and files are handled differently."
+
+[[flow.node]]
+id = "detect"
+col = 0
+row = 13
+kind = "action"
+label = "Detect the language, then put the transcription job"
+symbol = "transcription_worker"
+match = "next_task = detect_language_task(task['path'], original_task_data=task)"
+explain = "The detect stage is marked done first, then the follow-up transcription job is queued."
+user_label = "Detect the language, then queue the transcription"
+user_explain = "Once the language is known, the transcription job for the file is queued."
+
+[[flow.node]]
+id = "recheck_q"
+col = 1
+row = 12
+kind = "decision"
+label = "Subtitle appeared while waiting?"
+symbol = "transcription_worker"
+match = "if not _result_awaited(task['path']) and _planned_subtitle_exists(task['path'], task['force_language'], task['transcribe_or_translate']):"
+settings = ["SKIP_IF_TARGET_SUBTITLES_EXIST"]
+explain = "A job can wait hours. Before transcribing, checks 1 and 4 run again (only while SKIP_IF_TARGET_SUBTITLES_EXIST is on). A request that an upload is waiting for always runs."
+
+[[flow.node]]
+id = "recheck_skip"
+col = 2
+row = 13
+kind = "stop"
+label = "Skip: a subtitle appeared"
+symbol = "transcription_worker"
+match = "a subtitle appeared while the job waited in the queue"
+explain = "Logged and counted as done; the media server is still refreshed."
+
+[[flow.node]]
+id = "gen"
+col = 1
+row = 13
+kind = "action"
+label = "gen_subtitles: transcribe or translate"
+symbol = "transcription_worker"
+match = "gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'), job=task)"
+explain = "Writes the SRT or LRC next to the media file."
+user_label = "Transcribe or translate"
+
+[[flow.node]]
+id = "done"
+col = 1
+row = 14
+kind = "action"
+label = "mark_done: clear active and saved record"
+symbol = "transcription_worker"
+match = "task_queue.mark_done(task, keep_record=bool(next_task))"
+explain = "Always runs. The path leaves the processing set and its saved row is removed, except between a detect job and its follow-up."
+user_label = "Finish: remove the job from the queue"
+user_explain = "Always runs. The job is removed from the queue and from the queue file, except between language detection and the transcription that follows it."
+
+[[flow.edge]]
+from = "dedupe_q"
+to = "dup"
+label = "yes"
+
+[[flow.edge]]
+from = "dedupe_q"
+to = "audio_q"
+label = "no"
+
+[[flow.edge]]
+from = "audio_q"
+to = "no_audio"
+label = "no"
+
+[[flow.edge]]
+from = "audio_q"
+to = "lang"
+label = "yes"
+
+[[flow.edge]]
+from = "lang"
+to = "skip_q"
+
+[[flow.edge]]
+from = "skip_q"
+to = "skipped"
+label = "yes"
+
+[[flow.edge]]
+from = "skip_q"
+to = "detect_q"
+label = "no"
+
+[[flow.edge]]
+from = "detect_q"
+to = "detect_task"
+label = "yes"
+
+[[flow.edge]]
+from = "detect_q"
+to = "file_task"
+label = "no"
+
+[[flow.edge]]
+from = "detect_task"
+to = "put_q"
+calls = true
+
+[[flow.edge]]
+from = "file_task"
+to = "put_q"
+calls = true
+
+[[flow.edge]]
+from = "put_q"
+to = "joined"
+label = "no"
+
+[[flow.edge]]
+from = "put_q"
+to = "priority"
+label = "yes"
+
+[[flow.edge]]
+from = "priority"
+to = "persist_q"
+calls = true
+
+[[flow.edge]]
+from = "persist_q"
+to = "no_save"
+label = "no"
+
+[[flow.edge]]
+from = "persist_q"
+to = "save"
+label = "yes"
+
+[[flow.edge]]
+from = "no_save"
+to = "worker"
+
+[[flow.edge]]
+from = "save"
+to = "worker"
+
+[[flow.edge]]
+from = "worker"
+to = "type_q"
+
+[[flow.edge]]
+from = "type_q"
+to = "detect"
+label = "yes"
+
+[[flow.edge]]
+from = "type_q"
+to = "recheck_q"
+label = "no"
+
+[[flow.edge]]
+from = "recheck_q"
+to = "recheck_skip"
+label = "yes"
+
+[[flow.edge]]
+from = "recheck_q"
+to = "gen"
+label = "no"
+
+[[flow.edge]]
+from = "gen"
+to = "done"
+
+[[flow.edge]]
+from = "recheck_skip"
+to = "done"
+
+[[flow.edge]]
+from = "detect"
+to = "done"
+
+[[flow.scenario]]
+id = "queued"
+label = "A new file is queued and transcribed"
+path = ["dedupe_q", "audio_q", "lang", "skip_q", "detect_q", "file_task", "put_q", "priority", "persist_q", "save", "worker", "type_q", "recheck_q", "gen", "done"]
+
+[[flow.scenario]]
+id = "detect"
+label = "Unknown language, detection on"
+path = ["dedupe_q", "audio_q", "lang", "skip_q", "detect_q", "detect_task", "put_q", "priority", "persist_q", "save", "worker", "type_q", "detect", "done"]
+
+[[flow.scenario]]
+id = "rejected"
+label = "Rejected at admission"
+user_label = "Rejected before the skip checks"
+path = ["dedupe_q", "audio_q", "no_audio"]
+
+[[flow.scenario]]
+id = "skipped"
+label = "A skip rule matches"
+path = ["dedupe_q", "audio_q", "lang", "skip_q", "skipped"]
+
+[[flow.scenario]]
+id = "recheck"
+label = "A subtitle appears while the job waits"
+path = ["worker", "type_q", "recheck_q", "recheck_skip", "done"]
+
+# ---------------------------------------------------------------------------------------------------------------------
+
+[[flow]]
+id = "storage"
+title = "Probe cache and queue file"
+intro = "The probe cache and the queue file are separate. The probe cache keeps raw ffprobe facts so restarts do not re-probe unchanged files; it never stores a skip decision. The queue file keeps resumable jobs. Neither records which files a scan has seen."
+# The probe cache layers, SQLite rows and the atomic queue file write are internals. What a user needs from them
+# (what survives a restart, PROBE_CACHE_PATH, QUEUE_FILE) is in the FAQ and on the Settings tab.
+audience = "dev"
+
+[[flow.node]]
+id = "need"
+col = 1
+row = 0
+kind = "event"
+label = "A skip check needs a file's streams"
+symbol = "_ProbeCache.get_facts"
+match = "speculative: bool = False"
+explain = "Admission and the prefetch threads ask the probe cache for the stream facts of a path."
+
+[[flow.node]]
+id = "stat_q"
+col = 1
+row = 1
+kind = "decision"
+label = "Can the file be stat'ed?"
+symbol = "_ProbeCache.get_facts"
+match = "st = os.stat(path)"
+explain = "Size and nanosecond mtime are the freshness key."
+
+[[flow.node]]
+id = "nostat"
+col = 2
+row = 1
+kind = "stop"
+label = "No facts: caller may reject"
+symbol = "_ProbeCache.get_facts"
+match = 'log_failure(f"Could not stat {path}: {e}")'
+explain = "Nothing is cached. Prefetch does not warn; admission logs a warning."
+
+[[flow.node]]
+id = "memo_q"
+col = 1
+row = 2
+kind = "decision"
+label = "Memory entry with same size and mtime?"
+symbol = "_ProbeCache.get_facts"
+match = "if hit and hit[0] == size and hit[1] == mtime_ns:"
+explain = "Layer 1 is a bounded in-process memo that is always on."
+
+[[flow.node]]
+id = "memo_hit"
+col = 2
+row = 2
+kind = "action"
+label = "Return the memory facts"
+symbol = "_ProbeCache.get_facts"
+match = "self._memo.move_to_end(path)"
+explain = "A hit means only that the stream facts are known, not that the file was ever accepted. Skip decisions are recalculated from current settings."
+
+[[flow.node]]
+id = "db_q"
+col = 1
+row = 3
+kind = "decision"
+label = "SQLite row matches?"
+symbol = "_ProbeCache.get_facts"
+match = "if row and row[0] == size and row[1] == mtime_ns:"
+settings = ["PROBE_CACHE_PATH"]
+explain = "Layer 2 is a SQLite file next to the models (PROBE_CACHE_PATH). It is skipped on network filesystems."
+
+[[flow.node]]
+id = "db_hit"
+col = 2
+row = 3
+kind = "action"
+label = "Promote to memory, return"
+symbol = "_ProbeCache.get_facts"
+match = "facts = json.loads(row[2])"
+settings = ["PROBE_CACHE_PATH"]
+explain = "Facts stored by an earlier run are reused after a restart."
+
+[[flow.node]]
+id = "probe_q"
+col = 1
+row = 4
+kind = "decision"
+label = "Does ffprobe succeed?"
+symbol = "_ProbeCache.get_facts"
+match = "facts = self._extract(probe(path))"
+explain = "On a miss the file is probed once. Threads that ask for the same path wait for that one probe."
+
+[[flow.node]]
+id = "probe_fail"
+col = 2
+row = 4
+kind = "stop"
+label = "Failure is not cached"
+symbol = "_ProbeCache.get_facts"
+match = 'log_failure(f"Probe failed for {path}, not caching: {cause}")'
+explain = "Returns no facts, and the next lookup tries again."
+
+[[flow.node]]
+id = "store"
+col = 1
+row = 5
+kind = "action"
+label = "Remember in memory, write facts to SQLite"
+symbol = "_ProbeCache.get_facts"
+match = 'db.execute("INSERT OR REPLACE INTO probe VALUES (?, ?, ?, ?)", (path, size, mtime_ns, json.dumps(facts)))'
+settings = ["PROBE_CACHE_PATH"]
+explain = "Only raw stream facts are stored (codecs, language tags, forced and default flags), never a decision."
+
+[[flow.node]]
+id = "db_fail"
+col = 2
+row = 5
+kind = "stop"
+label = "SQLite error: warn once, continue in memory"
+symbol = "_ProbeCache._disable_db"
+match = "self._db_failed = True"
+settings = ["PROBE_CACHE_PATH"]
+explain = "One warning is logged and the memory cache is used for the rest of the process. Facts are still returned."
+
+[[flow.node]]
+id = "put_event"
+col = 1
+row = 7
+kind = "event"
+label = "A file job is admitted"
+symbol = "DeduplicatedQueue.put"
+match = "self._schedule_save_locked()"
+settings = ["QUEUE_FILE"]
+explain = "Queue operations schedule a save of the saved-jobs set."
+
+[[flow.node]]
+id = "sched"
+col = 1
+row = 8
+kind = "action"
+label = "Schedule a save, coalesced for a second"
+symbol = "DeduplicatedQueue._schedule_save_locked"
+match = "self._persist_dirty.set()"
+explain = "A writer thread wakes, waits up to a second to batch changes, then writes. A crash can lose jobs queued during that second."
+
+[[flow.node]]
+id = "write"
+col = 1
+row = 9
+kind = "queue"
+label = "Write QUEUE_FILE.tmp as JSON"
+symbol = "DeduplicatedQueue._write_loop"
+match = "json.dump(records, f)"
+settings = ["QUEUE_FILE"]
+explain = "Disk work happens outside the queue lock so puts and completions keep moving."
+
+[[flow.node]]
+id = "replace"
+col = 1
+row = 10
+kind = "action"
+label = "Replace QUEUE_FILE atomically"
+symbol = "DeduplicatedQueue._write_loop"
+match = "os.replace(tmp, self._persist_path)"
+settings = ["QUEUE_FILE"]
+explain = "The old file stays intact until the new one is complete."
+
+[[flow.node]]
+id = "save_fail"
+col = 2
+row = 10
+kind = "stop"
+label = "Warn: queued files won't survive a restart"
+symbol = "DeduplicatedQueue._write_loop"
+match = "queued files won't survive a restart"
+explain = "A failed write logs one warning, counts a save failure and retries."
+
+[[flow.node]]
+id = "finished"
+col = 1
+row = 11
+kind = "action"
+label = "Job finished: remove its saved row"
+symbol = "DeduplicatedQueue.mark_done"
+match = "self._persisted.pop(task_id, None)"
+explain = "Another save is scheduled. A detect job keeps its record until the follow-up job replaces it."
+
+[[flow.node]]
+id = "restart"
+col = 1
+row = 12
+kind = "event"
+label = "After a restart: read QUEUE_FILE"
+symbol = "DeduplicatedQueue._read_saved"
+match = "saved = json.load(f)"
+settings = ["QUEUE_FILE"]
+explain = "An unreadable file is ignored with a warning. Saved jobs stay in the file until they are queued again or dropped."
+
+[[flow.node]]
+id = "readmit"
+col = 1
+row = 13
+kind = "action"
+label = "Re-admit each job through admission"
+symbol = "restore_queue"
+match = "if os.path.isfile(path) and gen_subtitles_queue(path, ttype, lang, **rec):"
+explain = "Normal skip rules apply, so a file that got a subtitle meanwhile is dropped. Media server tokens are not saved; current settings are used."
+
+[[flow.edge]]
+from = "need"
+to = "stat_q"
+
+[[flow.edge]]
+from = "stat_q"
+to = "nostat"
+label = "no"
+
+[[flow.edge]]
+from = "stat_q"
+to = "memo_q"
+label = "yes"
+
+[[flow.edge]]
+from = "memo_q"
+to = "memo_hit"
+label = "yes"
+
+[[flow.edge]]
+from = "memo_q"
+to = "db_q"
+label = "no"
+
+[[flow.edge]]
+from = "db_q"
+to = "db_hit"
+label = "yes"
+
+[[flow.edge]]
+from = "db_q"
+to = "probe_q"
+label = "no"
+
+[[flow.edge]]
+from = "probe_q"
+to = "probe_fail"
+label = "no"
+
+[[flow.edge]]
+from = "probe_q"
+to = "store"
+label = "yes"
+
+[[flow.edge]]
+from = "store"
+to = "db_fail"
+label = "write fails"
+calls = true
+
+[[flow.edge]]
+from = "put_event"
+to = "sched"
+calls = true
+
+[[flow.edge]]
+from = "sched"
+to = "write"
+
+[[flow.edge]]
+from = "write"
+to = "replace"
+
+[[flow.edge]]
+from = "replace"
+to = "save_fail"
+label = "fails"
+
+[[flow.edge]]
+from = "replace"
+to = "finished"
+label = "later"
+
+[[flow.edge]]
+from = "finished"
+to = "restart"
+label = "restart"
+
+[[flow.edge]]
+from = "restart"
+to = "readmit"
+
+[[flow.scenario]]
+id = "memory-hit"
+label = "Probe: memory hit"
+path = ["need", "stat_q", "memo_q", "memo_hit"]
+
+[[flow.scenario]]
+id = "restart-hit"
+label = "Probe: SQLite hit after a restart"
+path = ["need", "stat_q", "memo_q", "db_q", "db_hit"]
+
+[[flow.scenario]]
+id = "probe-miss"
+label = "Probe: miss, ffprobe, store"
+path = ["need", "stat_q", "memo_q", "db_q", "probe_q", "store"]
+
+[[flow.scenario]]
+id = "probe-fails"
+label = "Probe: ffprobe fails"
+path = ["need", "stat_q", "memo_q", "db_q", "probe_q", "probe_fail"]
+
+[[flow.scenario]]
+id = "queue-save"
+label = "Queue file: save and restore"
+path = ["put_event", "sched", "write", "replace", "finished", "restart", "readmit"]
