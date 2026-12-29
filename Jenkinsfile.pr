@@ -1,0 +1,38 @@
+pipeline {
+  agent { label 'built-in' }
+  options { disableConcurrentBuilds(); buildDiscarder(logRotator(numToKeepStr: '30')) }
+  triggers { cron('H/5 * * * *') }
+  stages {
+    stage('Scan open pull requests') {
+      steps {
+        sh 'curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/ngallodev/subgen/pulls?state=open&per_page=100" -o open-prs.json'
+        script {
+          def current = sh(script: '''python3 - <<'PY'
+import json
+for pr in json.load(open("open-prs.json", encoding="utf-8")):
+    target = pr["base"]["ref"]
+    if target in ("main", "dev"):
+        print(pr["number"], pr["head"]["sha"], target)
+PY''', returnStdout: true).trim().readLines()
+          if (!fileExists('pr-state.txt')) {
+            writeFile file: 'pr-state.txt', text: current.join('\n') + '\n'
+            echo "Recorded ${current.size()} existing PR heads as the initial poll baseline."
+          } else {
+            def seen = readFile('pr-state.txt').readLines() as Set
+            def changed = current.findAll { !seen.contains(it) }
+            changed.each { row ->
+              def values = row.split(' ')
+              def number = values[0]
+              def sha = values[1]
+              def target = values[2]
+              build job: target == 'dev' ? 'subgen-local-dev' : 'subgen-local', wait: false,
+                parameters: [string(name: 'GIT_REF', value: number), string(name: 'PR_TARGET', value: target), string(name: 'PR_SHA', value: sha)]
+            }
+            writeFile file: 'pr-state.txt', text: current.join('\n') + '\n'
+            echo "Queued ${changed.size()} changed PR head(s)."
+          }
+        }
+      }
+    }
+  }
+}
