@@ -428,8 +428,47 @@ class TestCounts:
         blocker = tmp_path / "blocker"
         blocker.write_text("")                      # a file where the queue file's folder should be
         q = DeduplicatedQueue(persist_path=str(blocker / "queue.json"))
-        q.put(_task("/tv/a.mkv"))
-        assert q.save_soon(timeout=0.5) is False
-        counts = q.counts()
-        assert counts["saves"] == 0
-        assert counts["save_failures"] >= 1
+        try:
+            q.put(_task("/tv/a.mkv"))
+            assert q.save_soon(timeout=0.5) is False
+            counts = q.counts()
+            assert counts["saves"] == 0
+            assert counts["save_failures"] >= 1
+        finally:
+            q.close()
+
+    def test_close_flushes_and_stops_writer_thread(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        q.put(_task("/tv/flush.mkv"))
+        writer = q._persist_writer
+        assert writer is not None
+        q.close(timeout=2.0)
+        assert not writer.is_alive()
+        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/flush.mkv"]
+
+    def test_failed_write_cleans_tmp_and_backs_off(self, tmp_path, monkeypatch):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        q._persist_delay = 0.05
+        q._persist_max_backoff = 0.4
+        timestamps = []
+
+        def failing_replace(src, dst):
+            timestamps.append(time.monotonic())
+            raise OSError("disk full")
+
+        monkeypatch.setattr(os, "replace", failing_replace)
+        try:
+            q.put(_task("/tv/a.mkv"))
+            deadline = time.monotonic() + 2.0
+            while len(timestamps) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert len(timestamps) >= 3
+            assert not (tmp_path / "queue.json.tmp").exists()
+            # Second retry gap should be larger than the first (exponential backoff).
+            gap1 = timestamps[1] - timestamps[0]
+            gap2 = timestamps[2] - timestamps[1]
+            assert gap2 > gap1
+        finally:
+            q.close()
