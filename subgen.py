@@ -330,7 +330,6 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         stop_watching()
-        # Process-wide producers can still finish work after lifespan teardown.
         task_queue.save_soon()
         stop_whisper_servers()
         stop_cohere_server()
@@ -507,8 +506,6 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_generation = 0
         self._persist_saved_generation = 0
         self._persist_delay = 1.0
-        self._persist_max_backoff = 60.0
-        self._persist_closed = False
         self._persist_dirty = threading.Event()
         self._persist_now = threading.Event()
         self._persist_saved = threading.Condition(self._lock)
@@ -533,7 +530,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
         return [r for r in saved if isinstance(r, dict) and r.get("path")]
 
     def _schedule_save_locked(self):
-        if not self._persist_path or self._persist_closed:
+        if not self._persist_path:
             return
         self._persist_generation += 1
         if self._persist_writer is None:
@@ -542,17 +539,14 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_dirty.set()
 
     def _write_loop(self):
-        retry_delay = None
+        delay = self._persist_delay
         while True:
             self._persist_dirty.wait()
-            wait_seconds = self._persist_delay if retry_delay is None else retry_delay
             # A crash can lose jobs queued during this one-second coalescing delay.
-            self._persist_now.wait(wait_seconds)
+            self._persist_now.wait(delay)
+            self._persist_now.clear()
+            self._persist_dirty.clear()
             with self._lock:
-                if self._persist_closed and self._persist_generation == self._persist_saved_generation:
-                    return
-                self._persist_now.clear()
-                self._persist_dirty.clear()
                 generation = self._persist_generation
                 records = list(self._persisted.values())
             tmp = self._persist_path + ".tmp"
@@ -562,29 +556,23 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(records, f)
                 os.replace(tmp, self._persist_path)
-                retry_delay = None
+                delay = self._persist_delay
                 with self._lock:
                     self._counts["saves"] += 1
                     self._persist_saved_generation = generation
                     self._persist_warned = False
                     self._persist_saved.notify_all()
-                    if self._persist_closed and self._persist_generation == self._persist_saved_generation:
-                        return
             except Exception as e:
                 try:
-                    if os.path.exists(tmp):
-                        os.unlink(tmp)
+                    os.unlink(tmp)
                 except OSError:
                     pass
+                delay = min(delay * 2, 60.0)
                 with self._lock:
                     self._counts["save_failures"] += 1
                     if not self._persist_warned:
                         logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
                         self._persist_warned = True
-                    if self._persist_closed:
-                        self._persist_saved.notify_all()
-                        return
-                retry_delay = self._persist_delay if retry_delay is None else min(retry_delay * 2, self._persist_max_backoff)
                 self._persist_dirty.set()
 
     def save_soon(self, timeout=1.0):
@@ -599,21 +587,6 @@ class DeduplicatedQueue(queue.PriorityQueue):
             return self._persist_saved.wait_for(
                 lambda: self._persist_saved_generation >= generation, timeout=timeout
             )
-
-    def close(self, timeout=1.0):
-        """Flush and stop a standalone queue's writer after its producers have stopped.
-
-        Closing disables further persistence. The process-wide queue uses save_soon()
-        because its daemon workers can finish jobs after the app lifespan exits.
-        """
-        with self._lock:
-            self._persist_closed = True
-            writer = self._persist_writer
-            if writer is None:
-                return
-            self._persist_dirty.set()
-            self._persist_now.set()
-        writer.join(timeout=timeout)
 
     def put(self, item, block=True, timeout=None):
         with self._lock:
