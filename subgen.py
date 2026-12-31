@@ -5500,8 +5500,10 @@ def _admit_files(jobs):
 
 
 def _settle_files(stop_event):
-    while not stop_event.is_set():
+    while True:
         with _settling_lock:
+            if stop_event.is_set():
+                return
             has_pending = bool(_settling)
             if not has_pending:
                 _settling_wake.clear()

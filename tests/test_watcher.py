@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -1417,6 +1418,26 @@ def test_move_to_polling_releases_inotify_budget_and_respects_skip_marker(watche
     assert str(root) not in subgen._event_watches
     assert str(skipped / "ignored.mkv") not in subgen._settling
     assert str(kept / "wanted.mkv") in subgen._settling
+
+
+def test_idle_settle_worker_does_not_clear_shutdown_wake(monkeypatch):
+    stop = threading.Event()
+    wake = threading.Event()
+    settling_lock = subgen._settling_lock
+
+    @contextmanager
+    def lock_after_shutdown():
+        with settling_lock:
+            stop.set()
+            wake.set()
+            yield
+
+    monkeypatch.setattr(subgen, "_settling", {})
+    monkeypatch.setattr(subgen, "_settling_lock", lock_after_shutdown())
+    monkeypatch.setattr(subgen, "_settling_wake", wake)
+    monkeypatch.setattr(wake, "wait", lambda: pytest.fail("settle worker waited after shutdown"))
+    subgen._settle_files(stop)
+    assert wake.is_set()
 
 
 def test_stale_repoll_generation_exits_after_stop_and_restart(watcher, monkeypatch, tmp_path):
