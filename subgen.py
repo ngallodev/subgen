@@ -324,7 +324,6 @@ def _startup_jobs():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    probe_cache.reopen()
     threading.Thread(target=_startup_jobs, daemon=True).start()
     threading.Thread(target=preload_whisper_server, daemon=True, name='whisper-server-preload').start()
     try:
@@ -4205,26 +4204,18 @@ class _ProbeCache:
         self._db_path = ""
         self._db = None
         self._db_failed = False
-        self._closed = False
 
     def configure(self, db_path: str = "") -> None:
         """Set the persistent store path ('' disables it) and reset in-process state."""
         with self._lock:
             self._close_db()
             self._db_path, self._db_failed = db_path or "", False
-            self._closed = False
             self._memo.clear()
 
     def close(self) -> None:
-        """Close SQLite and keep it closed while in-flight probes finish."""
+        """Close the SQLite handle. A later probe reopens it lazily."""
         with self._lock:
-            self._closed = True
             self._close_db()
-
-    def reopen(self) -> None:
-        """Allow the next lifespan to open the persistent cache lazily."""
-        with self._lock:
-            self._closed = False
 
     def _close_db(self) -> None:
         if self._db is not None:
@@ -4242,7 +4233,7 @@ class _ProbeCache:
 
     def _get_db(self):
         """Lazily open the store. Caller holds self._lock. Returns None when disabled or broken."""
-        if self._closed or not self._db_path or self._db_failed:
+        if not self._db_path or self._db_failed:
             return None
         if self._db is None:
             try:
