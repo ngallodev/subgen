@@ -1515,16 +1515,19 @@ def receive_jellyfin_webhook(
         logging.debug(f"itemid is: {ItemId}")
 
         if (NotificationType == "ItemAdded" and procaddedmedia) or (NotificationType == "PlaybackStart" and procmediaonplay):
-            for item_id, fullpath in get_jellyfin_webhook_files(ItemId, jellyfinserver, jellyfintoken):
-                logging.debug(f"Full file path: {fullpath}")
-                gen_subtitles_queue(
-                    path_mapping(fullpath),
-                    transcribe_or_translate,
-                    playback=NotificationType == "PlaybackStart" and item_id == ItemId,
-                    jellyfin_item_id=item_id,
-                    jellyfin_server=jellyfinserver,
-                    jellyfin_token=jellyfintoken
-                )
+            try:
+                for item_id, fullpath in get_jellyfin_webhook_files(ItemId, jellyfinserver, jellyfintoken):
+                    logging.debug(f"Full file path: {fullpath}")
+                    gen_subtitles_queue(
+                        path_mapping(fullpath),
+                        transcribe_or_translate,
+                        playback=NotificationType == "PlaybackStart" and item_id == ItemId,
+                        jellyfin_item_id=item_id,
+                        jellyfin_server=jellyfinserver,
+                        jellyfin_token=jellyfintoken
+                    )
+            except Exception as e:
+                logging.exception(f"Failed to process Jellyfin webhook: {e}")
     else:
         return {
             "message": "This doesn't appear to be a properly configured Jellyfin webhook, please review the instructions again!"}
@@ -5164,21 +5167,11 @@ def get_jellyfin_webhook_files(item_id: str, jellyfin_url: str, jellyfin_token: 
                                 params={"userId": jellyfin_admin, "fields": "Path", "isMissing": "false"},
                                 timeout=_MEDIA_SERVER_TIMEOUT)
         response.raise_for_status()
-        listing = response.json()
-        items = listing.get("Items") if isinstance(listing, dict) else None
-        if not isinstance(items, list) or any(
-            not isinstance(episode, dict)
-            or not isinstance(episode.get("Id"), str)
-            or not _MEDIA_ITEM_ID.fullmatch(episode["Id"])
-            or (episode.get("Path") is not None and not isinstance(episode["Path"], str))
-            for episode in items
-        ):
-            raise ValueError("invalid episode list")
-    except (requests.RequestException, KeyError, ValueError) as e:
+        episodes = iter(response.json()['Items'])  # in aired order
+    except (requests.RequestException, KeyError) as e:
         logging.warning(f"Failed to list Jellyfin episodes for {item_id}: {e}")
         return
 
-    episodes = iter(items)  # in aired order
     # The listing can hold another version of this episode, under that version's ID.
     current_ids = {item_id, *(source['Id'] for source in item.get('MediaSources') or [])}
     for episode in episodes:
