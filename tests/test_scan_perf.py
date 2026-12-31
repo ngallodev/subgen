@@ -9,7 +9,6 @@ import pytest
 import subgen
 from language_code import LanguageCode
 
-# ruff: noqa: F811  (test parameters named `env` request the imported fixture)
 from .test_probe_cache import _make, env  # noqa: F401  (env is a fixture)
 
 LANGS = (LanguageCode.ENGLISH, LanguageCode.FRENCH, LanguageCode.NONE)
