@@ -266,6 +266,22 @@ def test_external_subtitle_uppercase_extension_matched(tmp_path):
         assert subgen.has_external_subtitle_in_language(str(video), LanguageCode.ENGLISH) is True
 
 
+@pytest.mark.parametrize("single_file", [False, True])
+def test_scan_filters_using_mapped_extension(tmp_path, monkeypatch, single_file):
+    source = tmp_path / "episode.source"
+    source.touch()
+    admitted = []
+    monkeypatch.setattr(subgen, "monitor", False)
+    monkeypatch.setattr(subgen, "use_path_mapping", True)
+    monkeypatch.setattr(subgen, "path_mapping_from", ".source")
+    monkeypatch.setattr(subgen, "path_mapping_to", ".mkv")
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *a, **kw: admitted.append(path) or True)
+
+    result = subgen.transcribe_existing(str(source if single_file else tmp_path))
+    assert result["queued"] == 1
+    assert admitted == [str(tmp_path / "episode.mkv")]
+
+
 def test_scan_skips_non_media_before_queue_check_and_single_file_does_not_double_check_audio(tmp_path, monkeypatch):
     (tmp_path / "ep.mkv").touch()
     (tmp_path / "ep.en.srt").touch()
