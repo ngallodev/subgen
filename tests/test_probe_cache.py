@@ -7,8 +7,10 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -314,6 +316,38 @@ def _fake_mounts(monkeypatch, tmp_path, *lines):
     mounts = tmp_path / "mounts"
     mounts.write_bytes(b"".join(os.fsencode(line) + b"\n" for line in lines))  # fsencode: non-UTF-8 names
     monkeypatch.setattr(subgen, "_MOUNTS_FILE", str(mounts))
+
+
+def test_close_prevents_an_inflight_probe_from_reopening_sqlite(tmp_path):
+    cache = subgen._ProbeCache()
+    cache.configure(str(tmp_path / "cache.db"))
+    media = tmp_path / "first.mkv"
+    media.touch()
+    started, finish = Event(), Event()
+
+    def probe(_path):
+        started.set()
+        assert finish.wait(timeout=5)
+        return {"streams": []}
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(cache.get_facts, str(media), probe)
+        try:
+            assert started.wait(timeout=5)
+            cache.close()
+        finally:
+            finish.set()
+        assert pending.result(timeout=5) == {"streams": []}
+        assert cache._db is None
+
+    cache.reopen()
+    try:
+        another = tmp_path / "second.mkv"
+        another.touch()
+        assert cache.get_facts(str(another), lambda _: {"streams": []}) == {"streams": []}
+        assert cache._db is not None
+    finally:
+        cache.close()
 
 
 def test_default_location_is_created_and_survives_restart(env, tmp_path, monkeypatch):
