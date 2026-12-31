@@ -4386,7 +4386,7 @@ def _read_mounts() -> dict[str, str]:
             continue
         # Mountpoints escape space, tab, newline and backslash as octal (e.g. \040).
         # Later lines for the same mountpoint (overmounts) overwrite earlier ones.
-        mountpoint = os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m.group(1), 8)]), fields[1]))
+        mountpoint = os.fsdecode(re.sub(rb'\\([0-3][0-7]{2})', lambda m: bytes([int(m.group(1), 8)]), fields[1]))
         mounts[mountpoint] = os.fsdecode(fields[2])
     return mounts
 
