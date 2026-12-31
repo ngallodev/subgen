@@ -271,3 +271,25 @@ def test_queue_settings_read_from_env(settings, expected):
     modes = ("NEXT_EPISODE", "SEASON", "SERIES")
     with _load_app({name.format(mode): value for name, value in settings.items() for mode in modes}) as app_module:
         assert [app_module.queue_next_episode, app_module.queue_season, app_module.queue_series] == [expected] * 3
+
+
+def test_jellyfin_missing_path_on_trigger_does_not_crash(jellyfin, monkeypatch):
+    app_module, server = jellyfin
+    server.items["virtual"] = {"Id": "virtual", "Type": "Movie"}
+    _post(app_module, "virtual")
+    assert _jobs(app_module) == []
+
+
+def test_jellyfin_requests_pass_timeout(jellyfin, monkeypatch):
+    app_module, _ = jellyfin
+    monkeypatch.setattr(app_module, "queue_next_episode", True)
+    timeouts = []
+    real_get = app_module.requests.get
+
+    def recording_get(*args, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return real_get(*args, **kwargs)
+
+    monkeypatch.setattr(app_module.requests, "get", recording_get)
+    _post(app_module, "s01e02")
+    assert timeouts and all(t is not None and t > 0 for t in timeouts)
