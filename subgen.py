@@ -1561,7 +1561,7 @@ def batch(
         directory: str = Query(...),
         forceLanguage: Union[str, None] = Query(default=None)
 ):
-    return transcribe_existing(directory, LanguageCode.from_string(forceLanguage))
+    return transcribe_existing(directory, LanguageCode.from_string(forceLanguage), watch=False)
 
 # ============================================================================
 # REFACTORED /ASR ENDPOINT WITH HASH-BASED DEDUPLICATION AND BLOCKING
@@ -6136,12 +6136,12 @@ def _walk_with_prefetch(path, onerror, workers):
     finally:
         pool.shutdown()
 
-def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
+def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE, watch: bool = True):
     # The directory listing cache is only valid for the duration of one scan.
     with _dir_cache_scan():
-        return _transcribe_existing(transcribe_folders, forceLanguage)
+        return _transcribe_existing(transcribe_folders, forceLanguage, watch=watch)
 
-def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
+def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE, watch: bool = True):
     transcribe_folders = transcribe_folders.split("|")
     logging.info("Starting to search folders to see if we need to create subtitles.")
     logging.debug("The folders are:")
@@ -6183,7 +6183,7 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
         logging.info(f"Finished scanning {path}: {found} files found, {queued} queued for subtitles "
                      f"(the rest had no audio, aren't media files, were already queued, or matched a skip rule).")
     # Set up the observer to watch for new files
-    if monitor:
+    if monitor and watch:
         _watch_folders(transcribe_folders)
         logging.info("Finished searching and queueing files for transcription. Now watching for new files.")
 
