@@ -5590,9 +5590,9 @@ class _FolderScanner(threading.Thread):
     listing lacks it or it is found under another path. One scanner serves one root; _FolderScanners
     runs them."""
 
-    def __init__(self):
+    def __init__(self, stop_event=None):
         super().__init__(daemon=True, name="watcher-scan")
-        self._stopping = threading.Event()
+        self._stopping = stop_event if stop_event is not None else threading.Event()
         self._lock = threading.Lock()  # guards _folders, _identities and the heaps
         self._folders = {}  # path -> _ScannedFolder
         self._root = None  # never dropped: nothing would add it again
@@ -5651,7 +5651,7 @@ class _FolderScanner(threading.Thread):
         # A folder that can't be listed is left to its parent's first check, which adds it as new.
         self._root = path
         pending = [path]
-        while pending:
+        while pending and not self._stopping.is_set():
             folder = pending.pop()
             try:
                 listing = _list_folder(folder)
@@ -5698,10 +5698,11 @@ class _FolderScanner(threading.Thread):
                 if self._identities.get(folder.identity) == path:
                     del self._identities[folder.identity]
                 folder.identity = identity
+            if owner == path or path == self._root:
+                old, folder.names = folder.names, names
         if owner != path and path != self._root:
             self._drop(path)  # now the same folder as one scanned under another path
             return
-        old, folder.names = folder.names, names
         if changed:
             # Drop the folders that went away first, so a renamed one can be added under its new name.
             for name, entry in old.items():
@@ -5713,8 +5714,11 @@ class _FolderScanner(threading.Thread):
             for name, entry in names.items():
                 if not entry[1] and old.get(name) != entry:
                     self._report(folder.handler.on_created, FileCreatedEvent(os.path.join(path, name)))
-        for child in [os.path.join(path, name) for name, (_, is_dir) in names.items() if is_dir]:
-            if child not in self._folders:
+        children = [os.path.join(path, name) for name, (_, is_dir) in names.items() if is_dir]
+        if children:
+            with self._lock:
+                missing_children = [child for child in children if child not in self._folders]
+            for child in missing_children:
                 # New, or not added by an earlier check, e.g. because it couldn't be read. Its own
                 # first check reports every file in it.
                 try:
@@ -5753,41 +5757,56 @@ class _FolderScanners:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._stopping = threading.Event()
         self._scanners = []
         self._started = self._stopped = False
 
     def schedule(self, handler, path, recursive=True):
-        scanner = _FolderScanner()
+        with self._lock:
+            if self._stopped:
+                return
+        scanner = _FolderScanner(stop_event=self._stopping)
         scanner.schedule(handler, path)  # lists the whole root: not under the lock
         with self._lock:
+            if self._stopped:
+                return
             self._scanners.append(scanner)
-            if self._started and not self._stopped:
+            if self._started:
                 scanner.start()
 
     def start(self):
         with self._lock:
+            if self._stopped:
+                return
             self._started = True
             for scanner in self._scanners:
-                scanner.start()
+                if scanner.ident is None:
+                    scanner.start()
 
     def stop(self):
         with self._lock:
             self._stopped = True
+            self._stopping.set()
             scanners = list(self._scanners)
         for scanner in scanners:
             scanner.stop()
 
     def join(self, timeout=None):
-        for scanner in list(self._scanners):
+        with self._lock:
+            scanners = list(self._scanners)
+        for scanner in scanners:
             if scanner.ident is not None:
                 scanner.join(timeout)
 
     def is_alive(self):
-        return any(scanner.is_alive() for scanner in list(self._scanners))
+        with self._lock:
+            scanners = list(self._scanners)
+        return any(scanner.is_alive() for scanner in scanners)
 
     @property
     def ident(self):
-        return 0 if self._started else None
+        with self._lock:
+            return 0 if self._started else None
 
 
 def _schedule_watch(path, use_events):

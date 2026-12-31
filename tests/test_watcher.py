@@ -1364,3 +1364,11 @@ def test_read_mounts_handles_carriage_return_in_mountpoint(tmp_path, monkeypatch
     mounts_file.write_bytes(b"tank/c /mnt/car\rriage zfs rw 0 0\n")
     monkeypatch.setattr(subgen, "_MOUNTS_FILE", str(mounts_file))
     assert subgen._read_mounts() == {"/mnt/car\rriage": "zfs"}
+
+
+def test_folder_scanners_start_after_stop_does_not_launch_threads(tmp_path):
+    scanners = subgen._FolderScanners()
+    scanners.schedule(subgen.NewFileHandler(), str(tmp_path))
+    scanners.stop()
+    scanners.start()
+    assert not scanners.is_alive()
