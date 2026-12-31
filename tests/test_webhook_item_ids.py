@@ -110,3 +110,29 @@ def test_next_plex_episode_with_invalid_id_sends_no_request(media_server, monkey
     monkeypatch.setattr(subgen, "plexserver", media_server.url)
     assert subgen.get_next_plex_episode("../../:/prefs") is None
     assert media_server.requests == []
+
+
+def test_plex_and_refresh_requests_pass_timeout(media_server, monkeypatch):
+    seen_timeouts = []
+    for method in ("get", "put", "post"):
+        orig = getattr(subgen.requests, method)
+
+        def make_wrapper(fn):
+            def wrapped(*args, **kwargs):
+                seen_timeouts.append(kwargs.get("timeout"))
+                return fn(*args, **kwargs)
+            return wrapped
+
+        monkeypatch.setattr(subgen.requests, method, make_wrapper(orig))
+
+    monkeypatch.setattr(subgen, "plexserver", media_server.url)
+    subgen.get_next_plex_episode("42")
+    with pytest.raises(Exception):
+        subgen.get_plex_file_name("42", media_server.url, "tok")
+    with pytest.raises(Exception):
+        subgen.refresh_plex_metadata("42", media_server.url, "tok")
+    with pytest.raises(Exception):
+        subgen.refresh_jellyfin_metadata("42", media_server.url, "tok")
+
+    assert len(seen_timeouts) == 4
+    assert all(t is not None and t > 0 for t in seen_timeouts)
