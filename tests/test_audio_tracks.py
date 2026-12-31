@@ -10,7 +10,6 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-import pytest
 from unittest.mock import patch
 import subgen
 from subgen import handle_multiple_audio_tracks

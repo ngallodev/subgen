@@ -17,7 +17,7 @@ import types
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import pytest
-from unittest.mock import patch, MagicMock, call
+from unittest.mock import patch, MagicMock
 import subgen
 from subgen import (
     get_subtitle_languages,

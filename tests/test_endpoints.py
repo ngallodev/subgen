@@ -103,7 +103,7 @@ class TestTautulli:
     def test_added_not_queued_when_procaddedmedia_false(self, client, monkeypatch):
         monkeypatch.setattr(subgen, "procaddedmedia", False)
         with patch.object(subgen, "gen_subtitles_queue") as mock_q:
-            resp = client.post(
+            client.post(
                 "/tautulli",
                 headers={"source": "Tautulli"},
                 json={"event": "added", "file": "/media/show.mkv"},

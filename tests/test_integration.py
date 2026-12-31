@@ -7,16 +7,13 @@ in the task_queue, and that path mapping is applied end-to-end.
 import sys
 import os
 import json
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import pytest
-from unittest.mock import patch
 from fastapi.testclient import TestClient
 import subgen
-from subgen import app, task_queue, DeduplicatedQueue
-from language_code import LanguageCode
+from subgen import app, DeduplicatedQueue
 
 
 @pytest.fixture(autouse=True)
