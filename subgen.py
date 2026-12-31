@@ -4800,7 +4800,7 @@ def _read_subtitle_dir(folder: str) -> _SubtitleDir:
     for entry in dir_entries:
         try:
             # is_file()/is_dir() follow symlinks, like os.path.isfile/isdir.
-            if entry.name.endswith(_SUBTITLE_EXTENSIONS) and entry.is_file():
+            if entry.name.lower().endswith(_SUBTITLE_EXTENSIONS) and entry.is_file():
                 files.append(entry.name)
             elif entry.is_dir():
                 subdirs.append(entry.name)

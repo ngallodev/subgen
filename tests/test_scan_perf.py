@@ -9,7 +9,26 @@ import pytest
 import subgen
 from language_code import LanguageCode
 
-from .test_probe_cache import _make, env  # noqa: F401  (env is a fixture)
+from . import test_probe_cache as _probe_cache
+from .test_probe_cache import _make
+
+
+@pytest.fixture
+def probe_env(monkeypatch):
+    """Point subgen at the real ffmpeg, count probes, and give each test a fresh cache."""
+    counts = {"probe": 0}
+    orig_probe = _probe_cache.real_ffmpeg.probe
+
+    def probe(*a, **k):
+        counts["probe"] += 1
+        return orig_probe(*a, **k)
+
+    monkeypatch.setattr(_probe_cache.real_ffmpeg, "probe", probe)
+    monkeypatch.setattr(subgen, "ffmpeg", _probe_cache.real_ffmpeg)
+    monkeypatch.setattr(subgen, "ignore_forced_subtitles", True)
+    subgen.probe_cache.configure("")
+    yield counts
+    subgen.probe_cache.configure("")
 
 LANGS = (LanguageCode.ENGLISH, LanguageCode.FRENCH, LanguageCode.NONE)
 
@@ -171,7 +190,7 @@ def _run_scan(root, workers, monkeypatch):
     return summary, queued
 
 
-def test_prefetch_yields_same_queue_as_serial(env, tmp_path, monkeypatch):
+def test_prefetch_yields_same_queue_as_serial(probe_env, tmp_path, monkeypatch):
     root = tmp_path / "lib"
     root.mkdir()
     for i in range(6):
@@ -182,19 +201,19 @@ def test_prefetch_yields_same_queue_as_serial(env, tmp_path, monkeypatch):
     (root / "s4" / ".subgen_skip").write_text("")  # skip marker, if SKIP_MARKER matches this name
     monkeypatch.setattr(subgen, "SKIP_MARKER", ".subgen_skip")
     s1, q1 = _run_scan(root, 1, monkeypatch)
-    probes_serial = env["probe"]
-    env["probe"] = 0
+    probes_serial = probe_env["probe"]
+    probe_env["probe"] = 0
     s4, q4 = _run_scan(root, 4, monkeypatch)
     assert q4 == q1
     assert {k: v for k, v in s4.items() if k != "folders"} == {k: v for k, v in s1.items() if k != "folders"}
     assert q1  # something was queued
     assert str(root / "s4" / "ep4.mkv") not in q1
     assert str(root / "s3" / "ep3.mkv") not in q1  # no audio
-    assert env["probe"] >= probes_serial  # every media file probed at least once either way
+    assert probe_env["probe"] >= probes_serial  # every media file probed at least once either way
     assert not any(t.name.startswith("probe-prefetch") for t in threading.enumerate())
 
 
-def test_prefetch_disabled_values(env, tmp_path, monkeypatch):
+def test_prefetch_disabled_values(probe_env, tmp_path, monkeypatch):
     root = tmp_path / "lib"
     root.mkdir()
     _make(root / "a.mkv")
@@ -204,7 +223,7 @@ def test_prefetch_disabled_values(env, tmp_path, monkeypatch):
     assert subgen._probe_workers() >= 0
 
 
-def test_prefetch_failure_is_retried_and_warned_once(env, tmp_path, monkeypatch, caplog):
+def test_prefetch_failure_is_retried_and_warned_once(probe_env, tmp_path, monkeypatch, caplog):
     root = tmp_path / "lib"
     root.mkdir()
     flaky = _make(root / "flaky.mkv")
@@ -236,3 +255,12 @@ def test_prefetch_failure_is_retried_and_warned_once(env, tmp_path, monkeypatch,
     assert len(warnings) == 2, warnings
     assert any(w.startswith("Probe failed") and "corrupt.mkv" in w for w in warnings)
     assert any("dangling.mkv" in w and not w.startswith("Could not stat") for w in warnings)
+
+
+def test_external_subtitle_uppercase_extension_matched(tmp_path):
+    video = tmp_path / "Movie.mkv"
+    video.write_bytes(b"")
+    _touch(tmp_path / "Movie.EN.SRT")
+    assert subgen.has_external_subtitle_in_language(str(video), LanguageCode.ENGLISH) is True
+    with subgen._dir_cache_scan():
+        assert subgen.has_external_subtitle_in_language(str(video), LanguageCode.ENGLISH) is True
