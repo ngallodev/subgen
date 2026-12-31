@@ -144,7 +144,9 @@ class TestTranscribeCommand:
         monkeypatch.setattr(subgen.subprocess, "run", _fake_run_writing(self._unsure_line_payload()))
         loud = io.BytesIO()
         with wave.open(loud, "wb") as w:
-            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
             w.writeframes((b"\x00\x40\x00\xc0") * 16000 * 2)
         result = subgen._transcribe_whispercpp(loud.getvalue(), "transcribe", "en", "x.mkv")
         return result, calls
@@ -558,7 +560,7 @@ class TestWhisperServer:
 
     def test_transcribes_with_server_and_reuses_it(self, fake_server):
         first = subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
-        second = subgen._transcribe_whispercpp(_wav(), "translate", "fr", "b.wav")
+        subgen._transcribe_whispercpp(_wav(), "translate", "fr", "b.wav")
         assert first.language == "en"
         assert " ".join(s["text"] for s in first.segments) == "Ask not what your country"
         assert len(fake_server.starts()) == 1          # one process, model loaded once
@@ -715,7 +717,6 @@ class TestRealWhisperServer:
     ("cpu", "", "medium-q8_0"),         # an empty WHISPER_MODEL means "not set"
 ])
 def test_default_whisper_model(monkeypatch, backend, model_env, expected):
-    import importlib.util
     monkeypatch.setenv("GGML_BACKEND", backend)
     if model_env is None:
         monkeypatch.delenv("WHISPER_MODEL", raising=False)

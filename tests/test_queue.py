@@ -289,7 +289,7 @@ class TestPersistence:
         q = DeduplicatedQueue(persist_path=str(f))
         monkeypatch.setattr(subgen, "task_queue", q)
         monkeypatch.setattr(subgen, "plextoken", "current")
-        monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda p, t, l, **kw: calls.append((p, t, l, kw)) or True)
+        monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda p, t, lang, **kw: calls.append((p, t, lang, kw)) or True)
         assert subgen.restore_queue() == 1
         assert calls == [(str(video), "translate", subgen.LanguageCode.from_string("de"),
                           {"plex_item_id": "7", "plex_token": "current"})]

@@ -11,7 +11,6 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-import pytest
 from unittest.mock import patch, MagicMock
 import subgen
 from subgen import should_skip_file
