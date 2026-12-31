@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
 
 import pytest
 
@@ -1375,14 +1374,10 @@ def test_folder_scanners_start_after_stop_does_not_launch_threads(tmp_path):
     assert scanners._scanners[0].ident is None
 
 
-def test_move_to_polling_releases_inotify_budget_and_respects_skip_marker(watcher, monkeypatch, tmp_path):
+def test_move_to_polling_releases_inotify_budget(watcher, monkeypatch, tmp_path):
     root = tmp_path / "root"
-    skipped = root / "skipped"
     kept = root / "kept"
-    skipped.mkdir(parents=True)
     kept.mkdir(parents=True)
-    (skipped / subgen.SKIP_MARKER).write_text("")
-    (skipped / "ignored.mkv").write_bytes(b"media")
     (kept / "wanted.mkv").write_bytes(b"media")
 
     class FakeEventObserver:
@@ -1410,41 +1405,10 @@ def test_move_to_polling_releases_inotify_budget_and_respects_skip_marker(watche
         subgen._event_watches[str(root)] = watch_token
         subgen._event_watch_folders[str(root)] = 5
         subgen._inotify_folders = 5
-        subgen._unwatched_folders[str(root)] = {str(skipped), str(kept)}
+        subgen._unwatched_folders[str(root)] = {str(kept)}
 
     subgen._move_to_polling(str(root))
     assert fake_obs.unscheduled == [watch_token]
     assert subgen._inotify_folders == 0
     assert str(root) not in subgen._event_watches
-    assert str(skipped / "ignored.mkv") not in subgen._settling
     assert str(kept / "wanted.mkv") in subgen._settling
-
-
-def test_idle_settle_worker_does_not_clear_shutdown_wake(monkeypatch):
-    stop = threading.Event()
-    wake = threading.Event()
-    settling_lock = subgen._settling_lock
-
-    @contextmanager
-    def lock_after_shutdown():
-        with settling_lock:
-            stop.set()
-            wake.set()
-            yield
-
-    monkeypatch.setattr(subgen, "_settling", {})
-    monkeypatch.setattr(subgen, "_settling_lock", lock_after_shutdown())
-    monkeypatch.setattr(subgen, "_settling_wake", wake)
-    monkeypatch.setattr(wake, "wait", lambda: pytest.fail("settle worker waited after shutdown"))
-    subgen._settle_files(stop)
-    assert wake.is_set()
-
-
-def test_stale_repoll_generation_exits_after_stop_and_restart(watcher, monkeypatch, tmp_path):
-    called = []
-    monkeypatch.setattr(subgen, "_move_to_polling", lambda *a, **k: called.append(a))
-    old_gen = subgen._watcher_generation
-    subgen.stop_watching()
-    subgen._watcher_stopped = False
-    subgen._poll_instead(str(tmp_path), generation=old_gen)
-    assert called == []

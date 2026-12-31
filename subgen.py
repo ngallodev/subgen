@@ -5284,7 +5284,6 @@ class NewFileHandler(FileSystemEventHandler):
                 _settling[file_path] = _Settling(
                     now, state, previous.first_seen, previous.changes + (state != previous.state)
                 )
-            _settling_wake.set()
 
     def on_created(self, event):
         self.handle_event(event, event.src_path)
@@ -5302,23 +5301,21 @@ class NewFileHandler(FileSystemEventHandler):
             _settling.pop(event.src_path, None)
 
 
-# Watcher runtime boundary.
-# Lock hierarchy (never invert): _watcher_start_lock -> _watcher_lock -> _settling_lock.
+# Lock order: _watcher_start_lock -> _watcher_lock -> _settling_lock.
 _observer = None
 _event_observer = None
 _watched_roots = set()
 _watcher_lock = threading.Lock()
 _watcher_start_lock = threading.Lock()
 _watcher_stopped = False
-_watcher_generation = 0  # bumped on stop_watching() so stale handoff threads exit cleanly
 WATCH_POLL_SECONDS = 1.0  # how soon a polled folder that just changed is checked again
 _SCAN_BUDGET = 50  # folder checks per second, for each polled root
 _SCAN_MAX_SECONDS = 30.0  # longest wait for a quiet folder, unless the budget needs longer
 _REPOLL_MAX_SECONDS = 300.0  # longest wait before trying again to poll a root that outgrew inotify
 _INOTIFY_LIMIT_FILE = "/proc/sys/fs/inotify/max_user_watches"
-_inotify_folders = 0  # folders of the roots already chosen for events; guarded by _watcher_lock
+_inotify_folders = 0  # folders of the roots already chosen for events; reset by stop_watching()
 _event_watches = {}  # events root -> its watchdog watch; reset by stop_watching()
-_event_watch_folders = {}  # events root -> charged folder count for _inotify_folders accounting
+_event_watch_folders = {}  # events root -> folders it added to _inotify_folders
 _unwatched_folders = {}  # events root -> folders watchdog could not add an inotify watch for
 # Use events only on known local filesystems. Other mounts can miss remote changes.
 _LOCAL_FILESYSTEMS = frozenset({
@@ -5381,13 +5378,11 @@ def _watch_backend(path, mode, mounts):
     # watchdog also skips folders silently once the inotify watch limit is reached, so keep
     # a tree on polling when it would use over half the limit (roots share one limit).
     # Folders added past the limit later are caught by _InotifyLimitHandler.
-    with _watcher_lock:
-        used_folders = _inotify_folders
     limit = _inotify_watch_limit()
-    symlinked, folders = _scan_tree(path, limit // 2 - used_folders if limit else float("inf"))
+    symlinked, folders = _scan_tree(path, limit // 2 - _inotify_folders if limit else float("inf"))
     if symlinked:
         return False, "symlinked folder", 0
-    if limit and used_folders + folders > limit // 2:
+    if limit and _inotify_folders + folders > limit // 2:
         logging.warning(f"{path} has too many folders for fs.inotify.max_user_watches={limit}, polling it. "
                         f"Raise fs.inotify.max_user_watches to watch it with events.")
         return False, "too many folders for the inotify watch limit", 0
@@ -5429,10 +5424,9 @@ def _file_state(file_path):
 
 _settling = {}
 _settling_lock = threading.Lock()
-_settling_wake = threading.Event()  # wakes _settle_files when _settling becomes non-empty or stops
 _settle_stop = threading.Event()
 _settle_worker = None
-_admit_jobs = None  # queue of (path, settle record) for the admit threads; guarded by _settling_lock
+_admit_jobs = None  # queue of (path, settle record) for the admit threads
 _admit_threads = []
 _admitting = set()  # paths queued for or being checked by an admit thread; guarded by _settling_lock
 
@@ -5466,7 +5460,6 @@ def _admit_settled(file_path, record):
             with _settling_lock:
                 if not _watcher_stopped and file_path not in _settling:
                     _settling[file_path] = _Settling(time.monotonic(), state, record.first_seen, record.changes + 1)
-                    _settling_wake.set()
             return
         if _still_being_written(file_path):
             logging.debug(f"{file_path} is still locked by the program writing it, "
@@ -5475,7 +5468,6 @@ def _admit_settled(file_path, record):
                 # An event since it settled has already put it back; keep that record.
                 if not _watcher_stopped and file_path not in _settling:
                     _settling[file_path] = record._replace(last_event=time.monotonic())
-                    _settling_wake.set()
             return
         NewFileHandler().create_subtitle(file_path)
     except Exception:
@@ -5500,18 +5492,7 @@ def _admit_files(jobs):
 
 
 def _settle_files(stop_event):
-    while True:
-        with _settling_lock:
-            if stop_event.is_set():
-                return
-            has_pending = bool(_settling)
-            if not has_pending:
-                _settling_wake.clear()
-        if not has_pending:
-            _settling_wake.wait()
-            continue
-        if stop_event.wait(WATCH_TICK_SECONDS):
-            return
+    while not stop_event.wait(WATCH_TICK_SECONDS):
         now = time.monotonic()
         with _settling_lock:
             pending = tuple(_settling.items())
@@ -5545,13 +5526,11 @@ def _settle_files(stop_event):
                         # look again next tick, so a change made since isn't lost.
                         continue
                     jobs = _admit_jobs
-                    if _watcher_stopped or jobs is None:  # stop_watching() is tearing down
+                    if jobs is None:  # stop_watching() is tearing down
                         return
                     _admitting.add(file_path)
                     record = _settling.pop(file_path)
-                    # Enqueue under _settling_lock so stop_watching() cannot drain jobs or
-                    # place shutdown sentinels ahead of this item.
-                    jobs.put((file_path, record))
+                    jobs.put((file_path, record))  # under the lock: stop_watching() must not get ahead of it
                 logging.debug(
                     f"Settled {file_path} after {time.monotonic() - first_seen:.1f}s "
                     f"({changes} change{'' if changes == 1 else 's'}), checking it"
@@ -5881,45 +5860,35 @@ class _InotifyLimitHandler(logging.Handler):
                 return
             first = root not in _unwatched_folders
             _unwatched_folders.setdefault(root, set()).add(folder)
-            generation = _watcher_generation
-            stop_event = _settle_stop
         if first:
-            threading.Thread(
-                target=_poll_instead, args=(root, generation, stop_event), daemon=True, name="watcher-repoll"
-            ).start()
+            threading.Thread(target=_poll_instead, args=(root,), daemon=True, name="watcher-repoll").start()
 
 
 logging.getLogger("watchdog.observers.inotify").addHandler(_InotifyLimitHandler())
 
 
-def _poll_instead(root, generation=None, stop_event=None):
+def _poll_instead(root):
     """Poll an events root that outgrew the inotify watch limit, retrying until that works."""
-    stop = stop_event if stop_event is not None else _settle_stop
     logging.warning(f"{root} now has more folders than fs.inotify.max_user_watches allows, polling it. "
                     f"Raise fs.inotify.max_user_watches to watch it with events after a restart.")
     delay = WATCH_POLL_SECONDS
     while True:
-        with _watcher_lock:
-            if _watcher_stopped or (generation is not None and generation != _watcher_generation):
-                return
         try:
-            _move_to_polling(root, generation=generation)
+            _move_to_polling(root)
             return
         except (OSError, RuntimeError) as e:
             logging.warning(f"Cannot poll {root}: {e}. Folders in it without an inotify watch are not watched. "
                             f"Trying again in {delay:g}s.")
-        if stop.wait(delay):  # set by stop_watching() for this lifecycle
+        if _settle_stop.wait(delay):  # set by stop_watching()
             return
         delay = min(delay * 2, _REPOLL_MAX_SECONDS)
 
 
-def _move_to_polling(root, generation=None):
+def _move_to_polling(root):
     """Start polling an events root, then drop its events watch. Raises if polling can't start."""
     global _inotify_folders
     with _watcher_start_lock:
         with _watcher_lock:
-            if _watcher_stopped or (generation is not None and generation != _watcher_generation):
-                return
             watch, observer = _event_watches.get(root), _event_observer
         if watch is None or observer is None:
             return  # the watcher was stopped
@@ -5931,15 +5900,13 @@ def _move_to_polling(root, generation=None):
             logging.debug(f"Events watch for {root} was already gone", exc_info=True)
         with _watcher_lock:
             _event_watches.pop(root, None)
-            _inotify_folders = max(0, _inotify_folders - _event_watch_folders.pop(root, 0))
+            _inotify_folders -= _event_watch_folders.pop(root, 0)
             folders = _unwatched_folders.pop(root, set())
         # Files written to those folders before the scanner listed them were never reported. One
         # reported twice (nested folders, or seen by the scanner too) is merged by the settle worker.
         handler = NewFileHandler()
         for top in folders:
-            if _is_in_skipped_dir(os.path.join(top, "_")):
-                continue
-            for folder, files in _walk_unskipped(top, onerror=None):
+            for folder, _, files in os.walk(top):
                 for name in files:
                     handler.on_created(FileCreatedEvent(os.path.join(folder, name)))
         logging.info(f"Watching for new files in {root} (polling, inotify watch limit reached)")
@@ -5947,7 +5914,7 @@ def _move_to_polling(root, generation=None):
 
 def _watch_folders(paths):
     """Start the needed process-wide observers and add new folder roots."""
-    global _settle_worker, _settle_stop, _admit_jobs, _admit_threads, _inotify_folders
+    global _settle_worker, _admit_jobs, _admit_threads, _inotify_folders
     # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
     # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
     # _watcher_lock is only held for the bookkeeping so stop_watching() never waits on a snapshot.
@@ -5963,22 +5930,18 @@ def _watch_folders(paths):
                 if any(_within_watch_root(path, root) for root in _watched_roots):
                     continue
                 if _settle_worker is None:
-                    stop_event = threading.Event()
-                    _settle_stop = stop_event
-                    jobs = queue.Queue()
-                    with _settling_lock:
-                        _admit_jobs = jobs
-                        _settling_wake.clear()
+                    _settle_stop.clear()
                     # PROBE_WORKERS of 0 or 1 still gets one admit thread.
+                    _admit_jobs = queue.Queue()
                     _admit_threads = [
-                        threading.Thread(target=_admit_files, args=(jobs,), daemon=True,
+                        threading.Thread(target=_admit_files, args=(_admit_jobs,), daemon=True,
                                          name=f"watcher-admit-{i}")
                         for i in range(max(1, _probe_workers()))
                     ]
                     for t in _admit_threads:
                         t.start()
                     _settle_worker = threading.Thread(
-                        target=_settle_files, args=(stop_event,), daemon=True, name="watcher-settle"
+                        target=_settle_files, args=(_settle_stop,), daemon=True, name="watcher-settle"
                     )
                     _settle_worker.start()
             if mode is None:
@@ -5989,11 +5952,8 @@ def _watch_folders(paths):
                 try:
                     if not _schedule_watch(path, True):
                         return
-                    with _watcher_lock:
-                        if _watcher_stopped:
-                            return
-                        _event_watch_folders[path] = folders
-                        _inotify_folders += folders  # charged only once the watch exists
+                    _event_watch_folders[path] = folders
+                    _inotify_folders += folders  # charged only once the watch exists
                 except (OSError, RuntimeError) as e:
                     limit = {errno.ENOSPC: "fs.inotify.max_user_watches",
                              errno.EMFILE: "fs.inotify.max_user_instances"}.get(getattr(e, "errno", None))
@@ -6015,13 +5975,15 @@ def _watch_folders(paths):
 
 def stop_watching():
     """Stop the process-wide observers and prevent them from restarting."""
-    global _observer, _event_observer, _watcher_stopped, _watcher_generation
-    global _settle_worker, _admit_jobs, _admit_threads, _inotify_folders
+    global _observer, _event_observer, _watcher_stopped, _settle_worker, _admit_jobs, _admit_threads
+    global _inotify_folders
     with _watcher_lock:
+        _watcher_stopped = True
         observers = (_observer, _event_observer)
         worker = _settle_worker
         admit_threads = _admit_threads
-        stop_event = _settle_stop
+        with _settling_lock:
+            jobs, _admit_jobs = _admit_jobs, None
         _observer = _event_observer = None
         _settle_worker = None
         _admit_threads = []
@@ -6030,15 +5992,7 @@ def stop_watching():
         _event_watch_folders.clear()
         _unwatched_folders.clear()
         _inotify_folders = 0
-        _watcher_generation += 1
-        with _settling_lock:
-            _watcher_stopped = True
-            jobs = _admit_jobs
-            _admit_jobs = None
-            _admitting.clear()
-            _settling.clear()
-            stop_event.set()
-            _settling_wake.set()
+        _settle_stop.set()
     try:
         if jobs is not None:
             # Drop files not yet checked, then tell each admit thread to exit. One still
