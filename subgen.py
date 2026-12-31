@@ -1432,7 +1432,7 @@ def receive_plex_webhook(
 ):
     try:
         plex_json = json.loads(payload)
-        if "PlexMediaServer" not in user_agent:
+        if "PlexMediaServer" not in (user_agent or ""):
             return {"message": "This doesn't appear to be a properly configured Plex webhook, please review the instructions again"}
 
         event = plex_json["event"]
@@ -1510,7 +1510,7 @@ def receive_jellyfin_webhook(
         file: str = Body(None),
         ItemId: str = Body(None),
 ):
-    if "Jellyfin-Server" in user_agent:
+    if "Jellyfin-Server" in (user_agent or ""):
         logging.debug(f"Jellyfin event detected is: {NotificationType}")
         logging.debug(f"itemid is: {ItemId}")
 
