@@ -31,8 +31,10 @@ pipeline {
                 env.RUN_DOCKER_PR = sh(script: "git diff --name-only origin/${params.PR_TARGET}...HEAD | grep -E '^(Dockerfile\\.whispercpp|requirements\\.whispercpp\\.txt|subgen\\.py|language_code\\.py|launcher\\.py|entrypoint\\.sh|\\.github/workflows/(build_JETSON|arm64_smoke)\\.yml)\$' >/dev/null && echo true || echo false", returnStdout: true).trim()
               }
             } else {
-              sh 'git fetch origin +refs/heads/*:refs/remotes/origin/* --prune'
-              sh "git checkout --force '${params.GIT_REF.replaceAll("'", "")}'"
+              withEnv(["TARGET_REF=${params.GIT_REF.trim()}"]) {
+                sh 'git fetch origin +refs/heads/*:refs/remotes/origin/* --prune'
+                sh 'git checkout --force "$TARGET_REF"'
+              }
             }
           }
           if (params.GIT_REF?.trim() && !(params.GIT_REF ==~ /[0-9]+/ && params.PR_TARGET?.trim())) {
@@ -121,9 +123,10 @@ pipeline {
             test -z "$missing" || { echo "$missing"; exit 1; }
             ls /opt/whisper | grep -E "libcudart|libcublas"
           '
+          trap 'rm -f jfk.wav ggml-tiny.bin out-jetson.txt' EXIT
           curl -fsSL -o jfk.wav https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.5/samples/jfk.wav
           curl -fsSL -o ggml-tiny.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
-            docker run --rm --platform linux/arm64 -v "$(pwd):/w" --entrypoint whisper-cli subgen:ci-jetson \\
+          docker run --rm --platform linux/arm64 -v "$(pwd):/w" --entrypoint whisper-cli subgen:ci-jetson \\
             -m /w/ggml-tiny.bin -f /w/jfk.wav -l en -nt | tee out-jetson.txt
           grep -qi country out-jetson.txt
         ''' }
@@ -150,6 +153,7 @@ pipeline {
             test -z "$missing" || { echo "$missing"; exit 1; }
             ls /opt/whisper | grep -E "libcudart|libcublas"
           '
+          trap 'rm -f jfk.wav ggml-tiny.bin out-jetson-pr.txt' EXIT
           curl -fsSL -o jfk.wav https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.5/samples/jfk.wav
           curl -fsSL -o ggml-tiny.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
           docker run --rm --platform linux/arm64 -v "$(pwd):/w" --entrypoint whisper-cli subgen:ci-jetson \\
@@ -165,17 +169,17 @@ pipeline {
       steps {
         catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') { sh '''
           set -eu
-          if [ "$BUILD_REF" != dev ]; then
+          if [ "$BUILD_REF" != dev ] || ! docker image inspect subgen:ci-cpu-arm64 >/dev/null 2>&1; then
             docker buildx create --name subgen-arm64-pr --use 2>/dev/null || docker buildx use subgen-arm64-pr
             docker buildx inspect --bootstrap
             docker buildx build --platform linux/arm64 --load --file Dockerfile.whispercpp \\
               --build-arg GGML_BACKEND=cpu --build-arg SUBGEN_BRANCH=dev --tag subgen:ci-cpu-arm64 .
           fi
+          trap 'docker rm -f subgen-arm64-smoke >/dev/null 2>&1 || true; rm -f jfk.wav out-arm64.txt lang-arm64.json' EXIT
           curl -fsSL -o jfk.wav https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.5/samples/jfk.wav
           docker run -d --platform linux/arm64 --name subgen-arm64-smoke -p 9000:9000 \\
             -e WHISPER_MODEL=tiny -e TRANSCRIBE_DEVICE=cpu -e MODEL_PATH=/models -e PUID=0 \\
             subgen:ci-cpu-arm64 python3 -u subgen.py
-          trap 'docker rm -f subgen-arm64-smoke >/dev/null 2>&1 || true' EXIT
           for i in $(seq 1 60); do curl -sf -o /dev/null http://127.0.0.1:9000/status && break; sleep 2; done
           curl -sf http://127.0.0.1:9000/status
           curl -sf -m 600 -F "audio_file=@jfk.wav" \\
@@ -187,37 +191,35 @@ pipeline {
       }
       post { always { sh 'docker buildx rm subgen-arm64-pr >/dev/null 2>&1 || true' } }
     }
-    stage('Version bump and template changelog') {
+    stage('Template changelog') {
       agent { label 'built-in' }
-      when { expression { env.BUILD_REF in ['main', 'dev'] && !env.CHANGE_ID } }
+      when { expression { env.BUILD_REF == 'dev' && !env.CHANGE_ID } }
       steps {
         withCredentials([usernamePassword(credentialsId: 'github-https-token', usernameVariable: 'PUSH_USER', passwordVariable: 'PUSH_TOKEN')]) {
           sh '''
             set -eu
             git config user.name 'Jenkins'
             git config user.email 'jenkins@localhost'
-            trap 'git remote set-url origin https://github.com/ngallodev/subgen.git' EXIT
-            git remote set-url origin "https://$PUSH_USER:$PUSH_TOKEN@github.com/ngallodev/subgen.git"
-            if [ "$BUILD_REF" = main ] && git diff-tree --no-commit-id --name-only -r "$GIT_COMMIT" | grep -qx subgen.py \\
-               && ! git log -1 --pretty=%s | grep -q '^Bump version to'; then
-              if [ -n "${GIT_PREVIOUS_COMMIT:-}" ]; then
-                current=$(grep -oP "subgen_version\\s*=\\s*'\\K[^']+" subgen.py)
-                year_now=$(date +%Y); month_now=$(date +%m)
-                year_cur=$(echo "$current" | cut -d. -f1); month_cur=$(echo "$current" | cut -d. -f2); patch_cur=$(echo "$current" | cut -d. -f3)
-                if [ "$year_now" = "$year_cur" ] && [ "$month_now" = "$month_cur" ]; then next="$year_now.$month_now.$((patch_cur + 1))"; else next="$year_now.$month_now.1"; fi
-                sed -i "s/subgen_version = '$current'/subgen_version = '$next'/" subgen.py
-                git add subgen.py && git commit -m "Bump version to $next" && git push origin HEAD:main
-              fi
-            fi
+            askpass=$(mktemp)
+            trap 'rm -f "$askpass"' EXIT
+            chmod 700 "$askpass"
+            cat <<'EOF' > "$askpass"
+#!/bin/sh
+case "$1" in
+  *Username*) printf '%s\n' "$PUSH_USER" ;;
+  *Password*) printf '%s\n' "$PUSH_TOKEN" ;;
+esac
+EOF
+            export GIT_ASKPASS="$askpass"
+            export GIT_TERMINAL_PROMPT=0
             if [ -n "${GIT_PREVIOUS_COMMIT:-}" ] && git diff-tree --no-commit-id --name-only -r "$GIT_COMMIT" | grep -qx subgen.xml; then
               python3 .github/scripts/template_changelog.py "${GIT_PREVIOUS_SUCCESSFUL_COMMIT:-$GIT_COMMIT^}" "$GIT_COMMIT"
               if ! git diff --quiet -- subgen.xml; then
-                git add subgen.xml && git commit -m 'Template changelog: update subgen.xml Date and Changes' && git push origin HEAD:"$BUILD_REF"
+                git add subgen.xml && git commit -m 'Template changelog: update subgen.xml Date and Changes' && git push https://github.com/ngallodev/subgen.git HEAD:refs/heads/dev
               fi
             fi
           '''
         }
-        script { env.SUBGEN_VERSION = sh(script: "grep -oP \"subgen_version\\s*=\\s*'\\K[^']+\" subgen.py", returnStdout: true).trim() }
       }
     }
     stage('Publish Docker Hub images') {
