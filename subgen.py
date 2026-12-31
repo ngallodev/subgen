@@ -330,6 +330,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         stop_watching()
+        # Process-wide producers can still finish work after lifespan teardown.
         task_queue.save_soon()
         stop_whisper_servers()
         stop_cohere_server()
@@ -600,7 +601,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
             )
 
     def close(self, timeout=1.0):
-        """Flush pending queue-file changes and stop the background writer thread."""
+        """Flush and stop a standalone queue's writer after its producers have stopped.
+
+        Closing disables further persistence. The process-wide queue uses save_soon()
+        because its daemon workers can finish jobs after the app lifespan exits.
+        """
         with self._lock:
             self._persist_closed = True
             writer = self._persist_writer
