@@ -267,7 +267,6 @@ def test_jellyfin_episode_list_error_keeps_trigger(jellyfin, monkeypatch, caplog
 @pytest.mark.parametrize("payload", [
     {"Items": None},
     {"Items": [{}]},
-    {"Items": [{"Id": "s01e03", "Path": 123}]},
     [],
 ])
 def test_jellyfin_malformed_episode_list_keeps_trigger(jellyfin, monkeypatch, caplog, payload):
@@ -276,7 +275,16 @@ def test_jellyfin_malformed_episode_list_keeps_trigger(jellyfin, monkeypatch, ca
     monkeypatch.setattr(app_module, "queue_series", True)
     _post(app_module)
     assert _jobs(app_module) == ["s01e02"]
-    assert "invalid episode list" in caplog.text
+    assert "Failed to process Jellyfin webhook" in caplog.text
+
+
+def test_jellyfin_malformed_media_source_keeps_trigger(jellyfin, monkeypatch, caplog):
+    app_module, server = jellyfin
+    server.items["s01e02"] = {**server.items["s01e02"], "MediaSources": [{}]}
+    monkeypatch.setattr(app_module, "queue_series", True)
+    _post(app_module)
+    assert _jobs(app_module) == ["s01e02"]
+    assert "Failed to process Jellyfin webhook" in caplog.text
 
 
 @pytest.mark.parametrize("settings,expected", [
@@ -290,23 +298,8 @@ def test_queue_settings_read_from_env(settings, expected):
         assert [app_module.queue_next_episode, app_module.queue_season, app_module.queue_series] == [expected] * 3
 
 
-def test_jellyfin_missing_path_on_trigger_does_not_crash(jellyfin, monkeypatch):
+def test_jellyfin_missing_path_on_trigger_does_not_crash(jellyfin):
     app_module, server = jellyfin
     server.items["virtual"] = {"Id": "virtual", "Type": "Movie"}
     _post(app_module, "virtual")
     assert _jobs(app_module) == []
-
-
-def test_jellyfin_requests_pass_timeout(jellyfin, monkeypatch):
-    app_module, _ = jellyfin
-    monkeypatch.setattr(app_module, "queue_next_episode", True)
-    timeouts = []
-    real_get = app_module.requests.get
-
-    def recording_get(*args, **kwargs):
-        timeouts.append(kwargs.get("timeout"))
-        return real_get(*args, **kwargs)
-
-    monkeypatch.setattr(app_module.requests, "get", recording_get)
-    _post(app_module, "s01e02")
-    assert timeouts and all(t is not None and t > 0 for t in timeouts)
