@@ -421,19 +421,28 @@ def test_import_time_wiring(tmp_path, setting, expected):
     assert out.splitlines()[-1] == expected
 
 
-def test_duration_and_track_lead_reuse_probe_cache(env, tmp_path):
+def test_duration_and_track_lead_reuse_probe_cache(env, monkeypatch, tmp_path):
     path = _make(tmp_path / "m.mkv", subs=("eng",))
+    real_probe = subgen.ffmpeg.probe
+
+    def probe_with_offset(*args, **kwargs):
+        result = real_probe(*args, **kwargs)
+        result["format"]["start_time"] = "1.0"
+        result["streams"][1]["start_time"] = "4.0"
+        return result
+
+    monkeypatch.setattr(subgen.ffmpeg, "probe", probe_with_offset)
     db = str(tmp_path / "cache.db")
     subgen.probe_cache.configure(db)
     assert subgen.has_audio(path) is True
     assert env["probe"] == 1
     duration = subgen._media_duration(path)
     assert duration is not None and duration > 0
-    assert subgen._track_lead_seconds(path, 1) >= 0.0
+    assert subgen._track_lead_seconds(path, 1) == 3.0
     assert env["probe"] == 1
 
     # Persisted timing facts survive a restart without re-probing.
     subgen.probe_cache.configure(db)
     assert subgen._media_duration(path) == duration
-    assert subgen._track_lead_seconds(path, 1) >= 0.0
+    assert subgen._track_lead_seconds(path, 1) == 3.0
     assert env["probe"] == 1
