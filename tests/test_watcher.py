@@ -1374,7 +1374,7 @@ def test_folder_scanners_start_after_stop_does_not_launch_threads(tmp_path):
     assert scanners._scanners[0].ident is None
 
 
-def test_move_to_polling_releases_inotify_budget(watcher, monkeypatch, tmp_path):
+def test_move_to_polling_releases_inotify_budget(watcher, tmp_path):
     root = tmp_path / "root"
     kept = root / "kept"
     kept.mkdir(parents=True)
