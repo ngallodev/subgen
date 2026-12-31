@@ -9,26 +9,8 @@ import pytest
 import subgen
 from language_code import LanguageCode
 
-from . import test_probe_cache as _probe_cache
-from .test_probe_cache import _make
-
-
-@pytest.fixture
-def probe_env(monkeypatch):
-    """Point subgen at the real ffmpeg, count probes, and give each test a fresh cache."""
-    counts = {"probe": 0}
-    orig_probe = _probe_cache.real_ffmpeg.probe
-
-    def probe(*a, **k):
-        counts["probe"] += 1
-        return orig_probe(*a, **k)
-
-    monkeypatch.setattr(_probe_cache.real_ffmpeg, "probe", probe)
-    monkeypatch.setattr(subgen, "ffmpeg", _probe_cache.real_ffmpeg)
-    monkeypatch.setattr(subgen, "ignore_forced_subtitles", True)
-    subgen.probe_cache.configure("")
-    yield counts
-    subgen.probe_cache.configure("")
+# ruff: noqa: F811  (test parameters named `env` request the imported fixture)
+from .test_probe_cache import _make, env  # noqa: F401  (env is a fixture)
 
 LANGS = (LanguageCode.ENGLISH, LanguageCode.FRENCH, LanguageCode.NONE)
 
@@ -190,7 +172,7 @@ def _run_scan(root, workers, monkeypatch):
     return summary, queued
 
 
-def test_prefetch_yields_same_queue_as_serial(probe_env, tmp_path, monkeypatch):
+def test_prefetch_yields_same_queue_as_serial(env, tmp_path, monkeypatch):
     root = tmp_path / "lib"
     root.mkdir()
     for i in range(6):
@@ -201,19 +183,19 @@ def test_prefetch_yields_same_queue_as_serial(probe_env, tmp_path, monkeypatch):
     (root / "s4" / ".subgen_skip").write_text("")  # skip marker, if SKIP_MARKER matches this name
     monkeypatch.setattr(subgen, "SKIP_MARKER", ".subgen_skip")
     s1, q1 = _run_scan(root, 1, monkeypatch)
-    probes_serial = probe_env["probe"]
-    probe_env["probe"] = 0
+    probes_serial = env["probe"]
+    env["probe"] = 0
     s4, q4 = _run_scan(root, 4, monkeypatch)
     assert q4 == q1
     assert {k: v for k, v in s4.items() if k != "folders"} == {k: v for k, v in s1.items() if k != "folders"}
     assert q1  # something was queued
     assert str(root / "s4" / "ep4.mkv") not in q1
     assert str(root / "s3" / "ep3.mkv") not in q1  # no audio
-    assert probe_env["probe"] >= probes_serial  # every media file probed at least once either way
+    assert env["probe"] >= probes_serial  # every media file probed at least once either way
     assert not any(t.name.startswith("probe-prefetch") for t in threading.enumerate())
 
 
-def test_prefetch_disabled_values(probe_env, tmp_path, monkeypatch):
+def test_prefetch_disabled_values(env, tmp_path, monkeypatch):
     root = tmp_path / "lib"
     root.mkdir()
     _make(root / "a.mkv")
@@ -223,7 +205,7 @@ def test_prefetch_disabled_values(probe_env, tmp_path, monkeypatch):
     assert subgen._probe_workers() >= 0
 
 
-def test_prefetch_failure_is_retried_and_warned_once(probe_env, tmp_path, monkeypatch, caplog):
+def test_prefetch_failure_is_retried_and_warned_once(env, tmp_path, monkeypatch, caplog):
     root = tmp_path / "lib"
     root.mkdir()
     flaky = _make(root / "flaky.mkv")
@@ -264,45 +246,3 @@ def test_external_subtitle_uppercase_extension_matched(tmp_path):
     assert subgen.has_external_subtitle_in_language(str(video), LanguageCode.ENGLISH) is True
     with subgen._dir_cache_scan():
         assert subgen.has_external_subtitle_in_language(str(video), LanguageCode.ENGLISH) is True
-
-
-@pytest.mark.parametrize("single_file", [False, True])
-def test_scan_filters_using_mapped_extension(tmp_path, monkeypatch, single_file):
-    source = tmp_path / "episode.source"
-    source.touch()
-    admitted = []
-    monkeypatch.setattr(subgen, "monitor", False)
-    monkeypatch.setattr(subgen, "use_path_mapping", True)
-    monkeypatch.setattr(subgen, "path_mapping_from", ".source")
-    monkeypatch.setattr(subgen, "path_mapping_to", ".mkv")
-    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *a, **kw: admitted.append(path) or True)
-
-    result = subgen.transcribe_existing(str(source if single_file else tmp_path))
-    assert result["queued"] == 1
-    assert admitted == [str(tmp_path / "episode.mkv")]
-
-
-def test_scan_skips_non_media_before_queue_check_and_single_file_does_not_double_check_audio(tmp_path, monkeypatch):
-    (tmp_path / "ep.mkv").touch()
-    (tmp_path / "ep.en.srt").touch()
-    (tmp_path / "poster.jpg").touch()
-    (tmp_path / "show.nfo").touch()
-
-    admitted = []
-    monkeypatch.setattr(subgen, "monitor", False)
-    monkeypatch.setattr(subgen, "use_path_mapping", False)
-    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda p, *a, **k: admitted.append(p) or True)
-
-    summary = subgen.transcribe_existing(str(tmp_path))
-    assert summary["files_found"] == 4
-    assert summary["queued"] == 1
-    assert admitted == [str(tmp_path / "ep.mkv")]
-
-    # Single-file scan should defer audio checks to gen_subtitles_queue rather than probing twice.
-    has_audio_calls = []
-    monkeypatch.setattr(subgen, "has_audio", lambda p: has_audio_calls.append(p) or True)
-    admitted.clear()
-    single = subgen.transcribe_existing(str(tmp_path / "ep.mkv"))
-    assert single["files_found"] == 1 and single["queued"] == 1
-    assert admitted == [str(tmp_path / "ep.mkv")]
-    assert has_audio_calls == []

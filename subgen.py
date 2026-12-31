@@ -324,7 +324,6 @@ def _startup_jobs():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    probe_cache.reopen()
     threading.Thread(target=_startup_jobs, daemon=True).start()
     threading.Thread(target=preload_whisper_server, daemon=True, name='whisper-server-preload').start()
     try:
@@ -4218,26 +4217,18 @@ class _ProbeCache:
         self._db_path = ""
         self._db = None
         self._db_failed = False
-        self._closed = False
 
     def configure(self, db_path: str = "") -> None:
         """Set the persistent store path ('' disables it) and reset in-process state."""
         with self._lock:
             self._close_db()
             self._db_path, self._db_failed = db_path or "", False
-            self._closed = False
             self._memo.clear()
 
     def close(self) -> None:
-        """Close SQLite and keep it closed while in-flight probes finish."""
+        """Close the SQLite handle. A later probe reopens it lazily."""
         with self._lock:
-            self._closed = True
             self._close_db()
-
-    def reopen(self) -> None:
-        """Allow the next lifespan to open the persistent cache lazily."""
-        with self._lock:
-            self._closed = False
 
     def _close_db(self) -> None:
         if self._db is not None:
@@ -4255,7 +4246,7 @@ class _ProbeCache:
 
     def _get_db(self):
         """Lazily open the store. Caller holds self._lock. Returns None when disabled or broken."""
-        if self._closed or not self._db_path or self._db_failed:
+        if not self._db_path or self._db_failed:
             return None
         if self._db is None:
             try:
@@ -6152,9 +6143,9 @@ def _walk_with_prefetch(path, onerror, workers):
                 root, files = item
                 submitted = 0
                 for file in files:
-                    file_path = path_mapping(os.path.join(root, file))
-                    if has_video_extension(file_path) or has_audio_extension(file_path):
-                        pool.submit(probe_cache.get_facts, file_path, ffmpeg.probe, speculative=True)
+                    if has_video_extension(file) or has_audio_extension(file):
+                        pool.submit(probe_cache.get_facts, path_mapping(os.path.join(root, file)), ffmpeg.probe,
+                                    speculative=True)
                         submitted += 1
                 pending.append((root, files, submitted))
                 ahead += submitted
@@ -6196,20 +6187,15 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
         if os.path.isfile(path):
             # a single file: os.walk would report it as an unreadable folder ("Not a directory", #403)
             summary["files_found"] += 1
-            file_path = path_mapping(path)
-            if (has_video_extension(file_path) or has_audio_extension(file_path)) and gen_subtitles_queue(
-                file_path, transcribe_or_translate, forceLanguage
-            ):
+            if gen_subtitles_queue(path_mapping(path), transcribe_or_translate, forceLanguage):
                 summary["queued"] += 1
         else:
             with closing(_walk_with_prefetch(path, _walk_error, workers)) as walk:
                 for root, files in walk:
                     for file in files:
                         summary["files_found"] += 1
-                        file_path = path_mapping(os.path.join(root, file))
-                        if not (has_video_extension(file_path) or has_audio_extension(file_path)):
-                            continue
-                        if gen_subtitles_queue(file_path, transcribe_or_translate, forceLanguage):
+                        file_path = os.path.join(root, file)
+                        if gen_subtitles_queue(path_mapping(file_path), transcribe_or_translate, forceLanguage):
                             summary["queued"] += 1
         found = summary["files_found"] - found_before
         queued = summary["queued"] - queued_before
