@@ -5590,9 +5590,9 @@ class _FolderScanner(threading.Thread):
     listing lacks it or it is found under another path. One scanner serves one root; _FolderScanners
     runs them."""
 
-    def __init__(self):
+    def __init__(self, stop_event=None):
         super().__init__(daemon=True, name="watcher-scan")
-        self._stopping = threading.Event()
+        self._stopping = stop_event if stop_event is not None else threading.Event()
         self._lock = threading.Lock()  # guards _folders, _identities and the heaps
         self._folders = {}  # path -> _ScannedFolder
         self._root = None  # never dropped: nothing would add it again
@@ -5651,7 +5651,7 @@ class _FolderScanner(threading.Thread):
         # A folder that can't be listed is left to its parent's first check, which adds it as new.
         self._root = path
         pending = [path]
-        while pending:
+        while pending and not self._stopping.is_set():
             folder = pending.pop()
             try:
                 listing = _list_folder(folder)
@@ -5753,11 +5753,12 @@ class _FolderScanners:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._stopping = threading.Event()
         self._scanners = []
         self._started = self._stopped = False
 
     def schedule(self, handler, path, recursive=True):
-        scanner = _FolderScanner()
+        scanner = _FolderScanner(stop_event=self._stopping)
         scanner.schedule(handler, path)  # lists the whole root: not under the lock
         with self._lock:
             self._scanners.append(scanner)
@@ -5766,6 +5767,8 @@ class _FolderScanners:
 
     def start(self):
         with self._lock:
+            if self._stopped:
+                return
             self._started = True
             for scanner in self._scanners:
                 scanner.start()
@@ -5773,6 +5776,7 @@ class _FolderScanners:
     def stop(self):
         with self._lock:
             self._stopped = True
+            self._stopping.set()
             scanners = list(self._scanners)
         for scanner in scanners:
             scanner.stop()
