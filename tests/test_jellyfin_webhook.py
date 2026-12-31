@@ -96,11 +96,12 @@ def jellyfin(jellyfin_app, monkeypatch, tmp_path):
                 if params.get("userId") != ["admin"] or params.get("fields") != ["Path"]:
                     self.send_error(400)
                     return
-                listed = [
-                    {**episode, "Path": None} if episode["Id"] in self.server.hidden_paths else episode
-                    for episode in self.server.episodes
-                ]
-                result = {"Items": listed}
+                result = self.server.listing_response
+                if result is None:
+                    result = {"Items": [
+                        {**episode, "Path": None} if episode["Id"] in self.server.hidden_paths else episode
+                        for episode in self.server.episodes
+                    ]}
             else:
                 result = None
             if result is None:
@@ -119,6 +120,7 @@ def jellyfin(jellyfin_app, monkeypatch, tmp_path):
         server.episodes = episodes
         server.listings = 0
         server.listing_fails = False
+        server.listing_response = None
         server.hidden_paths = set()
         server.legacy_item_route = True
         thread = threading.Thread(target=server.serve_forever)
@@ -262,6 +264,29 @@ def test_jellyfin_episode_list_error_keeps_trigger(jellyfin, monkeypatch, caplog
     assert "Jellyfin" in caplog.text and "503" in caplog.text
 
 
+@pytest.mark.parametrize("payload", [
+    {"Items": None},
+    {"Items": [{}]},
+    [],
+])
+def test_jellyfin_malformed_episode_list_keeps_trigger(jellyfin, monkeypatch, caplog, payload):
+    app_module, server = jellyfin
+    server.listing_response = payload
+    monkeypatch.setattr(app_module, "queue_series", True)
+    _post(app_module)
+    assert _jobs(app_module) == ["s01e02"]
+    assert "Failed to process Jellyfin webhook" in caplog.text
+
+
+def test_jellyfin_malformed_media_source_keeps_trigger(jellyfin, monkeypatch, caplog):
+    app_module, server = jellyfin
+    server.items["s01e02"] = {**server.items["s01e02"], "MediaSources": [{}]}
+    monkeypatch.setattr(app_module, "queue_series", True)
+    _post(app_module)
+    assert _jobs(app_module) == ["s01e02"]
+    assert "Failed to process Jellyfin webhook" in caplog.text
+
+
 @pytest.mark.parametrize("settings,expected", [
     ({"QUEUE_{}": "True"}, True),
     ({"PLEX_QUEUE_{}": "True"}, True),
@@ -271,3 +296,10 @@ def test_queue_settings_read_from_env(settings, expected):
     modes = ("NEXT_EPISODE", "SEASON", "SERIES")
     with _load_app({name.format(mode): value for name, value in settings.items() for mode in modes}) as app_module:
         assert [app_module.queue_next_episode, app_module.queue_season, app_module.queue_series] == [expected] * 3
+
+
+def test_jellyfin_missing_path_on_trigger_does_not_crash(jellyfin):
+    app_module, server = jellyfin
+    server.items["virtual"] = {"Id": "virtual", "Type": "Movie"}
+    _post(app_module, "virtual")
+    assert _jobs(app_module) == []
