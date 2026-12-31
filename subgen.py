@@ -5164,11 +5164,21 @@ def get_jellyfin_webhook_files(item_id: str, jellyfin_url: str, jellyfin_token: 
                                 params={"userId": jellyfin_admin, "fields": "Path", "isMissing": "false"},
                                 timeout=_MEDIA_SERVER_TIMEOUT)
         response.raise_for_status()
-        episodes = iter(response.json()['Items'])  # in aired order
+        listing = response.json()
+        items = listing.get("Items") if isinstance(listing, dict) else None
+        if not isinstance(items, list) or any(
+            not isinstance(episode, dict)
+            or not isinstance(episode.get("Id"), str)
+            or not _MEDIA_ITEM_ID.fullmatch(episode["Id"])
+            or (episode.get("Path") is not None and not isinstance(episode["Path"], str))
+            for episode in items
+        ):
+            raise ValueError("invalid episode list")
     except (requests.RequestException, KeyError, ValueError) as e:
         logging.warning(f"Failed to list Jellyfin episodes for {item_id}: {e}")
         return
 
+    episodes = iter(items)  # in aired order
     # The listing can hold another version of this episode, under that version's ID.
     current_ids = {item_id, *(source['Id'] for source in item.get('MediaSources') or [])}
     for episode in episodes:

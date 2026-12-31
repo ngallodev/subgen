@@ -96,11 +96,12 @@ def jellyfin(jellyfin_app, monkeypatch, tmp_path):
                 if params.get("userId") != ["admin"] or params.get("fields") != ["Path"]:
                     self.send_error(400)
                     return
-                listed = [
-                    {**episode, "Path": None} if episode["Id"] in self.server.hidden_paths else episode
-                    for episode in self.server.episodes
-                ]
-                result = {"Items": listed}
+                result = self.server.listing_response
+                if result is None:
+                    result = {"Items": [
+                        {**episode, "Path": None} if episode["Id"] in self.server.hidden_paths else episode
+                        for episode in self.server.episodes
+                    ]}
             else:
                 result = None
             if result is None:
@@ -119,6 +120,7 @@ def jellyfin(jellyfin_app, monkeypatch, tmp_path):
         server.episodes = episodes
         server.listings = 0
         server.listing_fails = False
+        server.listing_response = None
         server.hidden_paths = set()
         server.legacy_item_route = True
         thread = threading.Thread(target=server.serve_forever)
@@ -260,6 +262,21 @@ def test_jellyfin_episode_list_error_keeps_trigger(jellyfin, monkeypatch, caplog
     assert _jobs(app_module) == ["s01e02"]
     assert len(caplog.records) == 1
     assert "Jellyfin" in caplog.text and "503" in caplog.text
+
+
+@pytest.mark.parametrize("payload", [
+    {"Items": None},
+    {"Items": [{}]},
+    {"Items": [{"Id": "s01e03", "Path": 123}]},
+    [],
+])
+def test_jellyfin_malformed_episode_list_keeps_trigger(jellyfin, monkeypatch, caplog, payload):
+    app_module, server = jellyfin
+    server.listing_response = payload
+    monkeypatch.setattr(app_module, "queue_series", True)
+    _post(app_module)
+    assert _jobs(app_module) == ["s01e02"]
+    assert "invalid episode list" in caplog.text
 
 
 @pytest.mark.parametrize("settings,expected", [
