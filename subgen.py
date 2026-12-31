@@ -2118,10 +2118,21 @@ def _pcm_window(content: bytes, offset, length) -> bytes:
     return content[first:first + int(length * 16000) * 2]
 
 
-def _media_duration(path):
-    """Duration in seconds from ffprobe, or None if it can't be read."""
+def _probe_duration_uncached(path):
+    """Duration in seconds directly from ffprobe, for short-lived temp files."""
     try:
         return float(ffmpeg.probe(path)["format"]["duration"])
+    except Exception:
+        return None
+
+
+def _media_duration(path):
+    """Duration in seconds from the probe cache (or ffprobe on a miss), or None if unreadable."""
+    try:
+        facts = probe_cache.get_facts(path, ffmpeg.probe)
+        if facts is None:
+            return None
+        return float((facts.get("format") or {})["duration"])
     except Exception:
         return None
 
@@ -2298,7 +2309,7 @@ def extract_audio_segment_from_content(audio_content: bytes, start_time: int, du
         with tempfile.NamedTemporaryFile(prefix='subgen_detect_') as tmp:
             tmp.write(audio_content)
             tmp.flush()
-            start_time = detect_start(_media_duration(tmp.name), start_time, duration)
+            start_time = detect_start(_probe_duration_uncached(tmp.name), start_time, duration)
             logging.info(f"Extracting audio segment: start_time={start_time:g}s, duration={duration}s")
             out, _ = (
                 ffmpeg
@@ -4117,11 +4128,13 @@ def extract_audio_track_to_memory(input_video_path, track_index) -> bytes | None
 def _track_lead_seconds(path: str, track_index) -> float:
     """How much later a stream starts than the file as a whole (stream start_time - format start_time)."""
     try:
-        probe = ffmpeg.probe(path)
+        probe = probe_cache.get_facts(path, ffmpeg.probe)
+        if probe is None:
+            return 0.0
         stream = next((st for st in probe.get("streams", []) if st.get("index") == int(track_index)), None)
         if stream is None:
             return 0.0
-        return max(0.0, float(stream.get("start_time") or 0) - float(probe.get("format", {}).get("start_time") or 0))
+        return max(0.0, float(stream.get("start_time") or 0) - float((probe.get("format") or {}).get("start_time") or 0))
     except Exception as e:
         logging.debug(f"Could not read start times for {path}: {e}")
         return 0.0
@@ -4194,7 +4207,7 @@ class _ProbeCache:
     Any sqlite error logs one warning and falls back to the memo for the rest of the process.
     Failed probes are never cached.
     """
-    SCHEMA_VERSION = "1"
+    SCHEMA_VERSION = "2"
     MEMO_SIZE = 4096
 
     def __init__(self):
@@ -4269,20 +4282,28 @@ class _ProbeCache:
 
     @staticmethod
     def _extract(probe_result: dict) -> dict:
-        """Reduce ffprobe output to the raw per-stream facts the skip helpers read."""
+        """Reduce ffprobe output to the raw stream and container timing facts helpers read."""
         streams = []
         for s in probe_result.get("streams", []):
             tags = s.get("tags", {}) or {}
             disp = s.get("disposition", {}) or {}
-            streams.append({
+            entry = {
                 "index": s.get("index", 0),
                 "codec_type": s.get("codec_type"),
                 "codec_name": s.get("codec_name"),
                 "channels": s.get("channels", 0),
                 "tags": {k: tags[k] for k in ("language", "title") if k in tags},
                 "disposition": {k: disp[k] for k in ("default", "forced", "original", "comment") if k in disp},
-            })
-        return {"streams": streams}
+            }
+            if "start_time" in s:
+                entry["start_time"] = s["start_time"]
+            streams.append(entry)
+        fmt = probe_result.get("format") or {}
+        facts = {"streams": streams}
+        format_facts = {k: fmt[k] for k in ("duration", "start_time") if k in fmt}
+        if format_facts:
+            facts["format"] = format_facts
+        return facts
 
     def get_facts(self, path: str, probe, speculative: bool = False):
         """

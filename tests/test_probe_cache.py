@@ -419,3 +419,21 @@ def test_import_time_wiring(tmp_path, setting, expected):
     out = subprocess.run([sys.executable, "-c", "import subgen; print(subgen.probe_cache._db_path)"],
                          cwd=root, env=child_env, capture_output=True, text=True, timeout=120, check=True).stdout
     assert out.splitlines()[-1] == expected
+
+
+def test_duration_and_track_lead_reuse_probe_cache(env, tmp_path):
+    path = _make(tmp_path / "m.mkv", subs=("eng",))
+    db = str(tmp_path / "cache.db")
+    subgen.probe_cache.configure(db)
+    assert subgen.has_audio(path) is True
+    assert env["probe"] == 1
+    duration = subgen._media_duration(path)
+    assert duration is not None and duration > 0
+    assert subgen._track_lead_seconds(path, 1) >= 0.0
+    assert env["probe"] == 1
+
+    # Persisted timing facts survive a restart without re-probing.
+    subgen.probe_cache.configure(db)
+    assert subgen._media_duration(path) == duration
+    assert subgen._track_lead_seconds(path, 1) >= 0.0
+    assert env["probe"] == 1
