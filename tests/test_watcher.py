@@ -1372,7 +1372,7 @@ def test_folder_scanners_start_after_stop_does_not_launch_threads(tmp_path):
     scanners.schedule(subgen.NewFileHandler(), str(tmp_path))
     scanners.stop()
     scanners.start()
-    assert not scanners.is_alive()
+    assert scanners._scanners[0].ident is None
 
 
 def test_move_to_polling_releases_inotify_budget_and_respects_skip_marker(watcher, monkeypatch, tmp_path):
