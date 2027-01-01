@@ -128,7 +128,3 @@ def test_batch_endpoint_does_not_permanently_watch_scanned_folder(tmp_path, monk
     assert response.status_code == 200
     assert response.json()["queued"] == 1
     assert watched == []
-
-    # Direct startup/library scans still start watching when MONITOR=True.
-    transcribe_existing(str(tmp_path))
-    assert watched == [str(tmp_path)]

@@ -1561,7 +1561,7 @@ def batch(
         directory: str = Query(...),
         forceLanguage: Union[str, None] = Query(default=None)
 ):
-    return transcribe_existing(directory, LanguageCode.from_string(forceLanguage), watch=False)
+    return transcribe_existing(directory, LanguageCode.from_string(forceLanguage))
 
 # ============================================================================
 # REFACTORED /ASR ENDPOINT WITH HASH-BASED DEDUPLICATION AND BLOCKING
@@ -6136,12 +6136,12 @@ def _walk_with_prefetch(path, onerror, workers):
     finally:
         pool.shutdown()
 
-def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE, watch: bool = True):
+def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
     # The directory listing cache is only valid for the duration of one scan.
     with _dir_cache_scan():
-        return _transcribe_existing(transcribe_folders, forceLanguage, watch=watch)
+        return _transcribe_existing(transcribe_folders, forceLanguage)
 
-def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE, watch: bool = True):
+def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
     transcribe_folders = transcribe_folders.split("|")
     logging.info("Starting to search folders to see if we need to create subtitles.")
     logging.debug("The folders are:")
@@ -6182,11 +6182,6 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
         summary["folders"].append({"path": path, "files_found": found, "queued": queued, "exists": True})
         logging.info(f"Finished scanning {path}: {found} files found, {queued} queued for subtitles "
                      f"(the rest had no audio, aren't media files, were already queued, or matched a skip rule).")
-    # Set up the observer to watch for new files
-    if monitor and watch:
-        _watch_folders(transcribe_folders)
-        logging.info("Finished searching and queueing files for transcription. Now watching for new files.")
-
     # /batch returns this summary: say why when nothing was queued (#353).
     if not summary["queued"]:
         if summary["errors"]:
