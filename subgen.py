@@ -6182,11 +6182,6 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
         summary["folders"].append({"path": path, "files_found": found, "queued": queued, "exists": True})
         logging.info(f"Finished scanning {path}: {found} files found, {queued} queued for subtitles "
                      f"(the rest had no audio, aren't media files, were already queued, or matched a skip rule).")
-    # Set up the observer to watch for new files
-    if monitor:
-        _watch_folders(transcribe_folders)
-        logging.info("Finished searching and queueing files for transcription. Now watching for new files.")
-
     # /batch returns this summary: say why when nothing was queued (#353).
     if not summary["queued"]:
         if summary["errors"]:

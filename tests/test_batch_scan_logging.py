@@ -113,3 +113,18 @@ def test_missing_path_says_it_could_not_be_read(tmp_path):
     summary = transcribe_existing(str(tmp_path / "missing"))
     assert summary["errors"] == 1
     assert summary["message"].startswith("Nothing was queued: 1 path(s) were missing or unreadable")
+
+
+def test_batch_endpoint_does_not_permanently_watch_scanned_folder(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    (tmp_path / "ep.mkv").touch()
+    watched = []
+    monkeypatch.setattr(subgen, "monitor", True)
+    monkeypatch.setattr(subgen, "_watch_folders", lambda folders: watched.extend(folders))
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda *a, **k: True)
+
+    response = TestClient(subgen.app).post("/batch", params={"directory": str(tmp_path)})
+    assert response.status_code == 200
+    assert response.json()["queued"] == 1
+    assert watched == []
