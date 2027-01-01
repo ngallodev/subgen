@@ -6166,9 +6166,8 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
         if os.path.isfile(path):
             # a single file: os.walk would report it as an unreadable folder ("Not a directory", #403)
             summary["files_found"] += 1
-            if has_audio(path):
-                if gen_subtitles_queue(path_mapping(path), transcribe_or_translate, forceLanguage):
-                    summary["queued"] += 1
+            if gen_subtitles_queue(path_mapping(path), transcribe_or_translate, forceLanguage):
+                summary["queued"] += 1
         else:
             with closing(_walk_with_prefetch(path, _walk_error, workers)) as walk:
                 for root, files in walk:
