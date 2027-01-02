@@ -292,3 +292,10 @@ class TestBackendAndParamValidation:
     def test_asr_accepts_all_valid_values(self, client, task, output):
         resp = client.post(f"/asr?task={task}&output={output}", files={"audio_file": ("a.wav", b"RIFF0000", "audio/wav")})
         assert resp.status_code != 422
+
+    def test_plex_and_jellyfin_webhooks_handle_missing_user_agent(self):
+        plex_resp = subgen.receive_plex_webhook(user_agent=None, payload=json.dumps({"event": "media.play"}))
+        assert "properly configured Plex webhook" in plex_resp["message"]
+
+        jf_resp = subgen.receive_jellyfin_webhook(user_agent=None, NotificationType="PlaybackStart", ItemId="1")
+        assert "properly configured Jellyfin webhook" in jf_resp["message"]
