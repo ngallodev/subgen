@@ -1466,7 +1466,7 @@ def receive_plex_webhook(
 ):
     try:
         plex_json = json.loads(payload)
-        if "PlexMediaServer" not in user_agent:
+        if "PlexMediaServer" not in (user_agent or ""):
             return {"message": "This doesn't appear to be a properly configured Plex webhook, please review the instructions again"}
 
         event = plex_json["event"]
@@ -1544,21 +1544,24 @@ def receive_jellyfin_webhook(
         file: str = Body(None),
         ItemId: str = Body(None),
 ):
-    if "Jellyfin-Server" in user_agent:
+    if "Jellyfin-Server" in (user_agent or ""):
         logging.debug(f"Jellyfin event detected is: {NotificationType}")
         logging.debug(f"itemid is: {ItemId}")
 
         if (NotificationType == "ItemAdded" and procaddedmedia) or (NotificationType == "PlaybackStart" and procmediaonplay):
-            for item_id, fullpath in get_jellyfin_webhook_files(ItemId, jellyfinserver, jellyfintoken):
-                logging.debug(f"Full file path: {fullpath}")
-                gen_subtitles_queue(
-                    path_mapping(fullpath),
-                    transcribe_or_translate,
-                    playback=NotificationType == "PlaybackStart" and item_id == ItemId,
-                    jellyfin_item_id=item_id,
-                    jellyfin_server=jellyfinserver,
-                    jellyfin_token=jellyfintoken
-                )
+            try:
+                for item_id, fullpath in get_jellyfin_webhook_files(ItemId, jellyfinserver, jellyfintoken):
+                    logging.debug(f"Full file path: {fullpath}")
+                    gen_subtitles_queue(
+                        path_mapping(fullpath),
+                        transcribe_or_translate,
+                        playback=NotificationType == "PlaybackStart" and item_id == ItemId,
+                        jellyfin_item_id=item_id,
+                        jellyfin_server=jellyfinserver,
+                        jellyfin_token=jellyfintoken
+                    )
+            except Exception as e:
+                logging.exception(f"Failed to process Jellyfin webhook: {e}")
     else:
         return {
             "message": "This doesn't appear to be a properly configured Jellyfin webhook, please review the instructions again!"}
@@ -5014,6 +5017,9 @@ def _media_item_id(item_id) -> str:
     return item_id
 
 
+_MEDIA_SERVER_TIMEOUT = 30
+
+
 def get_next_plex_episode(current_episode_rating_key, stay_in_season: bool = False):
     """
     Get the next episode's ratingKey based on the current episode in Plex.
@@ -5028,7 +5034,7 @@ def get_next_plex_episode(current_episode_rating_key, stay_in_season: bool = Fal
         # Get current episode's metadata to fetch parent (season) ratingKey
         url = f"{plexserver}/library/metadata/{_media_item_id(current_episode_rating_key)}"
         headers = {"X-Plex-Token": plextoken}
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
         response.raise_for_status()
 
         # Parse XML response
@@ -5048,13 +5054,13 @@ def get_next_plex_episode(current_episode_rating_key, stay_in_season: bool = Fal
 
         # Get the list of seasons
         url = f"{plexserver}/library/metadata/{grandparent_rating_key}/children"
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
         response.raise_for_status()
         seasons = ET.fromstring(response.content).findall(".//Directory[@type='season']")
 
         # Get the list of episodes in the parent season
         url = f"{plexserver}/library/metadata/{parent_rating_key}/children"
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
         response.raise_for_status()
         #print(response.content)
 
@@ -5101,7 +5107,7 @@ def get_next_plex_episode(current_episode_rating_key, stay_in_season: bool = Fal
               if next_season_number is not None:
                 logging.debug("At end of season, try to find next season and first episode.")
                 url = f"{plexserver}/library/metadata/{next_season_number}/children"
-                response = requests.get(url, headers=headers)
+                response = requests.get(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
                 response.raise_for_status()
                 episodes = ET.fromstring(response.content).findall(".//Video")
                 current_episode_number = 0
@@ -5138,7 +5144,7 @@ def get_plex_file_name(itemid: str, server_ip: str, plex_token: str) -> str:
         "X-Plex-Token": plex_token,
     }
 
-    response = requests.get(url, headers=headers)
+    response = requests.get(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
 
     if response.status_code == 200:
         root = ET.fromstring(response.content)
@@ -5172,7 +5178,7 @@ def refresh_plex_metadata(itemid: str, server_ip: str, plex_token: str) -> None:
     }
 
     # Sending the PUT request to refresh metadata
-    response = requests.put(url, headers=headers)
+    response = requests.put(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
 
     # Check if the request was successful
     if response.status_code == 200:
@@ -5201,7 +5207,7 @@ def refresh_jellyfin_metadata(itemid: str, server_ip: str, jellyfin_token: str) 
         "Authorization": f"MediaBrowser Token={jellyfin_token}",
     }
 
-    response = requests.post(url, headers=headers)
+    response = requests.post(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
 
     # Check if the request was successful
     if response.status_code == 204:
@@ -5214,30 +5220,36 @@ def get_jellyfin_item(item_id: str, jellyfin_url: str, headers: dict) -> tuple[d
     """Return a Jellyfin item and the ID of the admin user it was read as."""
     item_id = _media_item_id(item_id)  # before any request goes out: the ID comes from the webhook and these
     # requests carry the Jellyfin token, so an ID with "../" could point the token at another endpoint.
-    users = json.loads(requests.get(f"{jellyfin_url}/Users", headers=headers).content)
+    users_response = requests.get(f"{jellyfin_url}/Users", headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
+    users_response.raise_for_status()
+    users = users_response.json()
     jellyfin_admin = get_jellyfin_admin(users)
 
-    response = requests.get(f"{jellyfin_url}/Users/{jellyfin_admin}/Items/{item_id}", headers=headers)
+    response = requests.get(f"{jellyfin_url}/Users/{jellyfin_admin}/Items/{item_id}", headers=headers,
+                            timeout=_MEDIA_SERVER_TIMEOUT)
     if response.status_code == 404:
         # Jellyfin's current API only documents /Items/{itemId}.
-        response = requests.get(f"{jellyfin_url}/Items/{item_id}", headers=headers, params={"userId": jellyfin_admin})
+        response = requests.get(f"{jellyfin_url}/Items/{item_id}", headers=headers,
+                                params={"userId": jellyfin_admin}, timeout=_MEDIA_SERVER_TIMEOUT)
 
     if response.status_code == 200:
-        return json.loads(response.content), jellyfin_admin
+        return response.json(), jellyfin_admin
     raise Exception(f"Error: {response.status_code}")
 
 def get_jellyfin_webhook_files(item_id: str, jellyfin_url: str, jellyfin_token: str):
     """Yield (item ID, path) for the item, then for the later episodes the QUEUE_* settings ask for."""
     headers = {"Authorization": f"MediaBrowser Token={jellyfin_token}"}
     item, jellyfin_admin = get_jellyfin_item(item_id, jellyfin_url, headers)
-    yield item_id, item['Path']
+    if item.get('Path'):
+        yield item_id, item['Path']
 
     if item.get('Type') != 'Episode' or not (queue_next_episode or queue_season or queue_series):
         return
 
     try:
         response = requests.get(f"{jellyfin_url}/Shows/{item['SeriesId']}/Episodes", headers=headers,
-                                params={"userId": jellyfin_admin, "fields": "Path", "isMissing": "false"})
+                                params={"userId": jellyfin_admin, "fields": "Path", "isMissing": "false"},
+                                timeout=_MEDIA_SERVER_TIMEOUT)
         response.raise_for_status()
         episodes = iter(response.json()['Items'])  # in aired order
     except (requests.RequestException, KeyError) as e:
