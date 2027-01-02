@@ -549,28 +549,35 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_dirty.set()
 
     def _write_loop(self):
+        delay = self._persist_delay
         while True:
             self._persist_dirty.wait()
             # A crash can lose jobs queued during this one-second coalescing delay.
-            self._persist_now.wait(self._persist_delay)
+            self._persist_now.wait(delay)
             self._persist_now.clear()
             self._persist_dirty.clear()
             with self._lock:
                 generation = self._persist_generation
                 records = list(self._persisted.values())
+            tmp = self._persist_path + ".tmp"
             try:
                 # Disk I/O stays outside the queue lock so puts and completions keep moving.
                 os.makedirs(os.path.dirname(os.path.abspath(self._persist_path)), exist_ok=True)
-                tmp = self._persist_path + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(records, f)
                 os.replace(tmp, self._persist_path)
+                delay = self._persist_delay
                 with self._lock:
                     self._counts["saves"] += 1
                     self._persist_saved_generation = generation
                     self._persist_warned = False
                     self._persist_saved.notify_all()
             except Exception as e:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                delay = min(delay * 2, 60.0)
                 with self._lock:
                     self._counts["save_failures"] += 1
                     if not self._persist_warned:
