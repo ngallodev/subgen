@@ -1357,3 +1357,10 @@ def test_folder_scanner_follows_another_link_when_the_scanned_one_is_removed(wat
     time.sleep(TEST_POLL_SECONDS * 10)
     (target / "e02.mkv").write_bytes(b"media")
     _wait_for(lambda: os.path.join(other, "e02.mkv") in admitted, timeout=TEST_SETTLE_SECONDS + 5)
+
+
+def test_read_mounts_handles_carriage_return_in_mountpoint(tmp_path, monkeypatch):
+    mounts_file = tmp_path / "mounts"
+    mounts_file.write_bytes(b"tank/c /mnt/car\rriage zfs rw 0 0\n")
+    monkeypatch.setattr(subgen, "_MOUNTS_FILE", str(mounts_file))
+    assert subgen._read_mounts() == {"/mnt/car\rriage": "zfs"}

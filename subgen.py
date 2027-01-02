@@ -4455,26 +4455,37 @@ _UNRAID_SHFS_HINT = (" On Unraid, make the appdata share exclusive to one pool o
                      "(e.g. /mnt/cache/appdata) instead of /mnt/user.")
 
 
-def _mount_fs_type(path: str) -> Optional[str]:
-    """Filesystem type of the mount holding path, or None if /proc/self/mounts can't be read."""
-    path = os.path.realpath(path)
+def _read_mounts() -> dict[str, str]:
+    """Map mountpoint -> filesystem type from /proc/self/mounts, or {} if unreadable."""
     try:
         # Bytes: mountpoints can hold any non-UTF-8 name, and os.fsdecode() matches how realpath() decodes them.
         with open(_MOUNTS_FILE, 'rb') as f:
             lines = f.read().split(b'\n')
     except OSError:
-        return None
-    best_mountpoint, best_type = '', None
+        return {}
+    mounts = {}
     for line in lines:
         fields = line.split(b' ')
         if len(fields) < 3:
             continue
         # Mountpoints escape space, tab, newline and backslash as octal (e.g. \040).
-        mountpoint = os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m.group(1), 8)]), fields[1]))
+        # Later lines for the same mountpoint (overmounts) overwrite earlier ones.
+        mountpoint = os.fsdecode(re.sub(rb'\\([0-3][0-7]{2})', lambda m: bytes([int(m.group(1), 8)]), fields[1]))
+        mounts[mountpoint] = os.fsdecode(fields[2])
+    return mounts
+
+
+def _mount_fs_type(path: str) -> Optional[str]:
+    """Filesystem type of the mount holding path, or None if /proc/self/mounts can't be read."""
+    mounts = _read_mounts()
+    if not mounts:
+        return None
+    path = os.path.realpath(path)
+    best_mountpoint, best_type = '', None
+    for mountpoint, fs_type in mounts.items():
         prefix = mountpoint.rstrip('/') + '/'
-        # >= so a later line for the same mountpoint (an overmount) wins
         if (path == mountpoint or path.startswith(prefix)) and len(mountpoint) >= len(best_mountpoint):
-            best_mountpoint, best_type = mountpoint, os.fsdecode(fields[2])
+            best_mountpoint, best_type = mountpoint, fs_type
     return best_type
 
 
@@ -5384,7 +5395,6 @@ WATCH_POLL_SECONDS = 1.0  # how soon a polled folder that just changed is checke
 _SCAN_BUDGET = 50  # folder checks per second, for each polled root
 _SCAN_MAX_SECONDS = 30.0  # longest wait for a quiet folder, unless the budget needs longer
 _REPOLL_MAX_SECONDS = 300.0  # longest wait before trying again to poll a root that outgrew inotify
-_MOUNTS_FILE = "/proc/self/mounts"
 _INOTIFY_LIMIT_FILE = "/proc/sys/fs/inotify/max_user_watches"
 _inotify_folders = 0  # folders of the roots already chosen for events; reset by stop_watching()
 _event_watches = {}  # events root -> its watchdog watch; reset by stop_watching()
@@ -5402,20 +5412,6 @@ def _watch_mode():
         return mode
     logging.warning(f"Invalid WATCH_MODE={value!r}, using auto")
     return "auto"
-
-
-def _read_watch_mounts():
-    mounts = {}
-    try:
-        with open(_MOUNTS_FILE, "rb") as f:
-            for line in f:
-                fields = line.split()
-                if len(fields) >= 3:
-                    mount = re.sub(rb"\\([0-3][0-7]{2})", lambda m: bytes([int(m[1], 8)]), fields[1])
-                    mounts[os.fsdecode(mount)] = os.fsdecode(fields[2])
-    except OSError:
-        return {}
-    return mounts
 
 
 def _within_watch_root(path, root):
@@ -6026,7 +6022,7 @@ def _watch_folders(paths):
                     _settle_worker.start()
             if mode is None:
                 mode = _watch_mode()
-                mounts = _read_watch_mounts() if mode == "auto" else {}
+                mounts = _read_mounts() if mode == "auto" else {}
             use_events, reason, folders = _watch_backend(path, mode, mounts)
             if use_events:
                 try:
