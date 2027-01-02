@@ -236,3 +236,12 @@ def test_prefetch_failure_is_retried_and_warned_once(env, tmp_path, monkeypatch,
     assert len(warnings) == 2, warnings
     assert any(w.startswith("Probe failed") and "corrupt.mkv" in w for w in warnings)
     assert any("dangling.mkv" in w and not w.startswith("Could not stat") for w in warnings)
+
+
+def test_external_subtitle_uppercase_extension_matched(tmp_path):
+    video = tmp_path / "Movie.mkv"
+    video.write_bytes(b"")
+    _touch(tmp_path / "Movie.EN.SRT")
+    assert subgen.has_external_subtitle_in_language(str(video), LanguageCode.ENGLISH) is True
+    with subgen._dir_cache_scan():
+        assert subgen.has_external_subtitle_in_language(str(video), LanguageCode.ENGLISH) is True
