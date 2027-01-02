@@ -1357,3 +1357,43 @@ def test_folder_scanner_follows_another_link_when_the_scanned_one_is_removed(wat
     time.sleep(TEST_POLL_SECONDS * 10)
     (target / "e02.mkv").write_bytes(b"media")
     _wait_for(lambda: os.path.join(other, "e02.mkv") in admitted, timeout=TEST_SETTLE_SECONDS + 5)
+
+
+def test_move_to_polling_releases_inotify_budget(watcher, tmp_path):
+    root = tmp_path / "root"
+    kept = root / "kept"
+    kept.mkdir(parents=True)
+    (kept / "wanted.mkv").write_bytes(b"media")
+
+    class FakeEventObserver:
+        def __init__(self):
+            self.unscheduled = []
+
+        def unschedule(self, watch):
+            self.unscheduled.append(watch)
+
+        def stop(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return False
+
+        ident = None
+
+    watch_token = object()
+    fake_obs = FakeEventObserver()
+    with subgen._watcher_lock:
+        subgen._event_observer = fake_obs
+        subgen._event_watches[str(root)] = watch_token
+        subgen._event_watch_folders[str(root)] = 5
+        subgen._inotify_folders = 5
+        subgen._unwatched_folders[str(root)] = {str(kept)}
+
+    subgen._move_to_polling(str(root))
+    assert fake_obs.unscheduled == [watch_token]
+    assert subgen._inotify_folders == 0
+    assert str(root) not in subgen._event_watches
+    assert str(kept / "wanted.mkv") in subgen._settling
