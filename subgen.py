@@ -332,6 +332,7 @@ async def lifespan(app: FastAPI):
     finally:
         stop_watching()
         task_queue.save_soon()
+        probe_cache.close()
         stop_whisper_servers()
         stop_cohere_server()
 
@@ -4302,6 +4303,11 @@ class _ProbeCache:
             self._db_path, self._db_failed = db_path or "", False
             self._memo.clear()
 
+    def close(self) -> None:
+        """Close the SQLite handle. A later probe reopens it lazily."""
+        with self._lock:
+            self._close_db()
+
     def _close_db(self) -> None:
         if self._db is not None:
             try:
@@ -4433,7 +4439,6 @@ class _ProbeCache:
                 if db is not None:
                     try:
                         db.execute("INSERT OR REPLACE INTO probe VALUES (?, ?, ?, ?)", (path, size, mtime_ns, json.dumps(facts)))
-                        db.commit()
                     except Exception as e:
                         self._disable_db(e)
             return facts
