@@ -5398,6 +5398,7 @@ _REPOLL_MAX_SECONDS = 300.0  # longest wait before trying again to poll a root t
 _INOTIFY_LIMIT_FILE = "/proc/sys/fs/inotify/max_user_watches"
 _inotify_folders = 0  # folders of the roots already chosen for events; reset by stop_watching()
 _event_watches = {}  # events root -> its watchdog watch; reset by stop_watching()
+_event_watch_folders = {}  # events root -> folders it added to _inotify_folders
 _unwatched_folders = {}  # events root -> folders watchdog could not add an inotify watch for
 # Use events only on known local filesystems. Other mounts can miss remote changes.
 _LOCAL_FILESYSTEMS = frozenset({
@@ -5964,6 +5965,7 @@ def _poll_instead(root):
 
 def _move_to_polling(root):
     """Start polling an events root, then drop its events watch. Raises if polling can't start."""
+    global _inotify_folders
     with _watcher_start_lock:
         with _watcher_lock:
             watch, observer = _event_watches.get(root), _event_observer
@@ -5977,6 +5979,7 @@ def _move_to_polling(root):
             logging.debug(f"Events watch for {root} was already gone", exc_info=True)
         with _watcher_lock:
             _event_watches.pop(root, None)
+            _inotify_folders -= _event_watch_folders.pop(root, 0)
             folders = _unwatched_folders.pop(root, set())
         # Files written to those folders before the scanner listed them were never reported. One
         # reported twice (nested folders, or seen by the scanner too) is merged by the settle worker.
@@ -6028,6 +6031,7 @@ def _watch_folders(paths):
                 try:
                     if not _schedule_watch(path, True):
                         return
+                    _event_watch_folders[path] = folders
                     _inotify_folders += folders  # charged only once the watch exists
                 except (OSError, RuntimeError) as e:
                     limit = {errno.ENOSPC: "fs.inotify.max_user_watches",
@@ -6063,6 +6067,7 @@ def stop_watching():
         _admit_threads = []
         _watched_roots.clear()
         _event_watches.clear()
+        _event_watch_folders.clear()
         _unwatched_folders.clear()
         _inotify_folders = 0
         _settle_stop.set()

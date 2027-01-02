@@ -1364,3 +1364,43 @@ def test_read_mounts_handles_carriage_return_in_mountpoint(tmp_path, monkeypatch
     mounts_file.write_bytes(b"tank/c /mnt/car\rriage zfs rw 0 0\n")
     monkeypatch.setattr(subgen, "_MOUNTS_FILE", str(mounts_file))
     assert subgen._read_mounts() == {"/mnt/car\rriage": "zfs"}
+
+
+def test_move_to_polling_releases_inotify_budget(watcher, tmp_path):
+    root = tmp_path / "root"
+    kept = root / "kept"
+    kept.mkdir(parents=True)
+    (kept / "wanted.mkv").write_bytes(b"media")
+
+    class FakeEventObserver:
+        def __init__(self):
+            self.unscheduled = []
+
+        def unschedule(self, watch):
+            self.unscheduled.append(watch)
+
+        def stop(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return False
+
+        ident = None
+
+    watch_token = object()
+    fake_obs = FakeEventObserver()
+    with subgen._watcher_lock:
+        subgen._event_observer = fake_obs
+        subgen._event_watches[str(root)] = watch_token
+        subgen._event_watch_folders[str(root)] = 5
+        subgen._inotify_folders = 5
+        subgen._unwatched_folders[str(root)] = {str(kept)}
+
+    subgen._move_to_polling(str(root))
+    assert fake_obs.unscheduled == [watch_token]
+    assert subgen._inotify_folders == 0
+    assert str(root) not in subgen._event_watches
+    assert str(kept / "wanted.mkv") in subgen._settling
