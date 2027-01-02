@@ -5040,6 +5040,9 @@ def _media_item_id(item_id) -> str:
     return item_id
 
 
+_MEDIA_SERVER_TIMEOUT = 30
+
+
 def get_next_plex_episode(current_episode_rating_key, stay_in_season: bool = False):
     """
     Get the next episode's ratingKey based on the current episode in Plex.
@@ -5054,7 +5057,7 @@ def get_next_plex_episode(current_episode_rating_key, stay_in_season: bool = Fal
         # Get current episode's metadata to fetch parent (season) ratingKey
         url = f"{plexserver}/library/metadata/{_media_item_id(current_episode_rating_key)}"
         headers = {"X-Plex-Token": plextoken}
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
         response.raise_for_status()
 
         # Parse XML response
@@ -5074,13 +5077,13 @@ def get_next_plex_episode(current_episode_rating_key, stay_in_season: bool = Fal
 
         # Get the list of seasons
         url = f"{plexserver}/library/metadata/{grandparent_rating_key}/children"
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
         response.raise_for_status()
         seasons = ET.fromstring(response.content).findall(".//Directory[@type='season']")
 
         # Get the list of episodes in the parent season
         url = f"{plexserver}/library/metadata/{parent_rating_key}/children"
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
         response.raise_for_status()
         #print(response.content)
 
@@ -5127,7 +5130,7 @@ def get_next_plex_episode(current_episode_rating_key, stay_in_season: bool = Fal
               if next_season_number is not None:
                 logging.debug("At end of season, try to find next season and first episode.")
                 url = f"{plexserver}/library/metadata/{next_season_number}/children"
-                response = requests.get(url, headers=headers)
+                response = requests.get(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
                 response.raise_for_status()
                 episodes = ET.fromstring(response.content).findall(".//Video")
                 current_episode_number = 0
@@ -5164,7 +5167,7 @@ def get_plex_file_name(itemid: str, server_ip: str, plex_token: str) -> str:
         "X-Plex-Token": plex_token,
     }
 
-    response = requests.get(url, headers=headers)
+    response = requests.get(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
 
     if response.status_code == 200:
         root = ET.fromstring(response.content)
@@ -5198,7 +5201,7 @@ def refresh_plex_metadata(itemid: str, server_ip: str, plex_token: str) -> None:
     }
 
     # Sending the PUT request to refresh metadata
-    response = requests.put(url, headers=headers)
+    response = requests.put(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
 
     # Check if the request was successful
     if response.status_code == 200:
@@ -5227,16 +5230,13 @@ def refresh_jellyfin_metadata(itemid: str, server_ip: str, jellyfin_token: str) 
         "Authorization": f"MediaBrowser Token={jellyfin_token}",
     }
 
-    response = requests.post(url, headers=headers)
+    response = requests.post(url, headers=headers, timeout=_MEDIA_SERVER_TIMEOUT)
 
     # Check if the request was successful
     if response.status_code == 204:
         logging.info("Metadata refresh queued successfully.")
     else:
         raise Exception(f"Error refreshing metadata: {response.status_code}")
-
-
-_MEDIA_SERVER_TIMEOUT = 30
 
 
 def get_jellyfin_item(item_id: str, jellyfin_url: str, headers: dict) -> tuple[dict, str]:
